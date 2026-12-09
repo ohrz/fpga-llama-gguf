@@ -463,7 +463,7 @@ bool gemv_valid(const unsigned cmd[GEMVQC_CMD_WORDS]) {
 #pragma HLS INLINE
     const unsigned format = cmd[1] & 0xffU, rows = cmd[2], cols = cmd[3];
     const bool q6_k = GEMVQ_HAS_Q6_K && format == GEMVQ_Q6_K, q4_1 = GEMVQ_HAS_Q4_1 && format == GEMVQ_Q4_1;
-    const bool k_quant = format == GEMVQ_Q5_K || q6_k;
+    const bool k_quant = GEMVQ_HAS_K && (format == GEMVQ_Q5_K || q6_k);
     const unsigned flags = cmd[1] & ~0xffU;
     return cmd[0] == GEMVQC_OP_GEMV && (flags & ~(GEMVQC_GEMV_SWIGLU | GEMVQC_GEMV_CONV | GEMVQC_GEMV_ADD)) == 0 &&
            (flags & (flags - 1U)) == 0 && rows != 0 &&
@@ -947,7 +947,7 @@ void run_list(const ap_uint<512> * w0, const ap_uint<512> * w1, const ap_uint<51
             // mem is not set in a pass without GEMVs; its format must not reach the quantizer's control flow then
             // (an undefined value stalls the RTL simulation, though not the hardware).
             const unsigned format = n != 0 ? mem[0].format : unsigned(GEMVQ_Q8_0);
-            const bool k_quant = format == GEMVQ_Q5_K || format == GEMVQ_Q6_K;
+            const bool k_quant = GEMVQ_HAS_K && (format == GEMVQ_Q5_K || format == GEMVQ_Q6_K);
             const bool from_nd = n != 0 && !out_gemv && nd_valid && x_off == nd_y && cols == nd_n;
             if (n != 0 && !from_nd && !out_gemv) gemvqc_ops::load_words(act + x_off / 16U, cols / 16U, buf_a);
             // The fences keep the pass events at the pass boundaries (they have no data dependence on the pass).

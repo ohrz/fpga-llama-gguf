@@ -256,7 +256,7 @@ void quantize_x_k(const ap_uint<512> * x, unsigned superblocks, xq_word (*local_
 // superblocks), else Q8_0 / Q8_1 (units = blocks).
 void quantize_any_stream(hls::stream<ap_uint<512>> & xin, bool k_quant, unsigned units, hls::stream<xmsg> & link,
                          bool q8_1) {
-    if (k_quant) {
+    if (GEMVQ_HAS_K && k_quant) {
         quantize_x_k_impl<1, true, true>(nullptr, units, nullptr, nullptr, link, &xin);
     } else {
         quantize_x_impl<1, true, true>(nullptr, units, nullptr, nullptr, q8_1, link, &xin);
@@ -480,7 +480,7 @@ void compute_words(hls::stream<ap_uint<512>> & words, const xq_word * local_xq, 
                    unsigned format, unsigned word_count, unsigned blocks_per_row,
                    hls::stream<float> & row_results, acc_t * racc = nullptr, bool first = true, bool last = true) {
     const bool q8 = format == GEMVQ_Q8_0, q4 = format == GEMVQ_Q4_0, q41 = GEMVQ_HAS_Q4_1 && format == GEMVQ_Q4_1;
-    const bool k5 = format == GEMVQ_Q5_K, k6 = GEMVQ_HAS_Q6_K && format == GEMVQ_Q6_K, kq = k5 || k6;
+    const bool k5 = GEMVQ_HAS_K && format == GEMVQ_Q5_K, k6 = GEMVQ_HAS_Q6_K && format == GEMVQ_Q6_K, kq = k5 || k6;
     const unsigned bpw = blocks_per_word(format);
     const unsigned headers = header_words(format);
     ap_uint<512> scales = 0;   // first header word: scale word, Q4_1 d word or K-quant meta word

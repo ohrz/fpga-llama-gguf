@@ -119,6 +119,13 @@ Data of the reference build:
 
   We tested this variant in the C simulation, in the RTL co-simulation and in the emulator. We did not build a
   bitstream with it. Refer to [ROADMAP.md](ROADMAP.md), item A7.
+- The K-quant path is a build switch (`GEMVQ_HAS_K` in `fpga/src/gemvqw.h`, default 1). With 0, the kernel runs
+  only Q4_0 and Q8_0. It does not run Q5_K, Q6_K or the Q8_K activations. This saves 720 DSPs and 126,000 LUTs
+  before C5, and 320 DSPs and 137,000 LUTs with C5 (HLS estimate, 20 engines). The feature word tells the backend,
+  which then runs K-quant matrices on the CPU. Thus the output head (Q6_K in the GGUF files) also runs on the CPU,
+  unless the GGUF file has a Q4_0 or Q8_0 head.
+
+  We tested this variant in the C simulation. We did not build a bitstream with it.
 
 HBM connections (`fpga/connectivity.cfg`):
 

@@ -19,8 +19,16 @@
 #ifndef GEMVQ_INT_SCALE
 #define GEMVQ_INT_SCALE 1
 #endif
+// K-quant path of the gemvqc kernels: Q5_K and Q6_K weights with Q8_K activations. 0 leaves only Q4_0 and Q8_0
+// (with Q4_1 if enabled) and saves ~720 DSP and ~126k LUT over 20 engines (HLS estimate, 2026-12-09).
+#ifndef GEMVQ_HAS_K
+#define GEMVQ_HAS_K 1
+#endif
 #ifndef GEMVQ_HAS_Q6_K
-#define GEMVQ_HAS_Q6_K 1
+#define GEMVQ_HAS_Q6_K GEMVQ_HAS_K
+#endif
+#if GEMVQ_HAS_Q6_K && !GEMVQ_HAS_K
+#error "GEMVQ_HAS_Q6_K needs GEMVQ_HAS_K"
 #endif
 // Weights in the word-aligned layout of gemvqw_layout.h; cols must be a multiple of 128. x is FP32 read as
 // 512-bit words (16 lanes, lane 0 in bits 31:0).
