@@ -184,7 +184,7 @@ struct xrt_qc_mem {
 // Analysis of one gemvqc16 split (xrt_qc_build_plan): fusions, skipped nodes and use counts. It depends only on the
 // graph structure, so it is kept per split and reused while the structure stays the same (xrt_qc_get_plan).
 struct xrt_qc_plan {
-    struct conv_plan {
+    struct conv_plan {  // get_rows: the state read (GET_ROWS or in-place view, xrt_qc_state_read)
         ggml_tensor * get_rows = nullptr, * concat = nullptr, * cpy = nullptr, * silu = nullptr;
         bool operator==(const conv_plan & o) const {
             return get_rows == o.get_rows && concat == o.concat && cpy == o.cpy && silu == o.silu;
@@ -965,8 +965,10 @@ static size_t xrt_qc_rows_span(const ggml_tensor * t) {
     return size_t(t->ne[1] - 1) * (t->nb[1] / sizeof(float)) + size_t(t->ne[0]);
 }
 
-// True if t is (a view of) GET_ROWS from an XRT_RS state: the conv and GDN ops run here only then.
+// True if t is (a view of) GET_ROWS from an XRT_RS state, or a view of the XRT_RS state itself (llama.cpp b13119
+// reads the states in place): the conv and GDN ops run here only then.
 static bool xrt_qc_rs_rows(const ggml_tensor * t) {
+    if (t != nullptr && t->view_src != nullptr && xrt_rs_buffer_of(t) != nullptr) return true;
     while (t != nullptr && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW)) t = t->src[0];
     return t != nullptr && t->op == GGML_OP_GET_ROWS && xrt_rs_buffer_of(t->src[0]) != nullptr;
 }
@@ -1732,8 +1734,25 @@ static const xrt_rs_tensor & xrt_rs_at(const ggml_tensor * t, const void * data,
     return *e;
 }
 
-// Pointer to row ids[0] of GET_ROWS node gr (the state slot a decode step reads).
+// The state read of a decode step: GET_ROWS of one row of an XRT_RS tensor, or the in-place view of one row of the
+// XRT_RS tensor (llama.cpp b13119). Null if t is neither.
+static ggml_tensor * xrt_qc_state_read(ggml_tensor * t) {
+    if (t->view_src != nullptr && xrt_rs_buffer_of(t) != nullptr) {
+        return ggml_is_contiguous(t) && ggml_nelements(t) == t->view_src->ne[0] ? t : nullptr;
+    }
+    t = const_cast<ggml_tensor *>(xrt_qc_view_root(t));
+    return t != nullptr && t->op == GGML_OP_GET_ROWS && xrt_rs_buffer_of(t->src[0]) != nullptr &&
+           ggml_nelements(t->src[1]) == 1 ? t : nullptr;
+}
+
+// XRT_RS tensor that holds the state a read rd (from xrt_qc_state_read) takes its row from.
+static const ggml_tensor * xrt_qc_state_src(const ggml_tensor * rd) {
+    return rd->op == GGML_OP_GET_ROWS ? rd->src[0] : rd;
+}
+
+// Pointer to the state row a read rd (from xrt_qc_state_read) takes: row ids[0] of GET_ROWS, or the in-place view.
 static const uint8_t * xrt_qc_state_row(const ggml_tensor * gr) {
+    if (gr->op != GGML_OP_GET_ROWS) return static_cast<const uint8_t *>(gr->data);
     const int32_t id = static_cast<const int32_t *>(gr->src[1]->data)[0];
     return static_cast<const uint8_t *>(gr->src[0]->data) + size_t(id) * gr->src[0]->nb[1];
 }
@@ -1853,14 +1872,13 @@ static bool xrt_qc_build_plan(const xrt_backend_context * ctx, struct ggml_cgrap
         if (node->op == GGML_OP_SSM_CONV) {
             conv_plan p;
             p.concat = node->src[0];
-            p.get_rows = p.concat->op == GGML_OP_CONCAT ? const_cast<ggml_tensor *>(xrt_qc_view_root(p.concat->src[0])) : nullptr;
+            p.get_rows = p.concat->op == GGML_OP_CONCAT ? xrt_qc_state_read(p.concat->src[0]) : nullptr;
             for (int j = 0; j < n_nodes; j++) {
                 ggml_tensor * m = cgraph->nodes[j];
                 if (m->op == GGML_OP_CPY && m->src[0]->view_src == p.concat && xrt_rs_buffer_of(m->src[1]) != nullptr) p.cpy = m;
                 if (m->op == GGML_OP_UNARY && ggml_get_unary_op(m) == GGML_UNARY_OP_SILU && m->src[0] == node) p.silu = m;
             }
-            if (p.get_rows == nullptr || p.get_rows->op != GGML_OP_GET_ROWS || xrt_rs_buffer_of(p.get_rows->src[0]) == nullptr ||
-                p.cpy == nullptr || p.cpy->src[0]->view_offs != sizeof(float) || ggml_nelements(p.get_rows->src[1]) != 1) {
+            if (p.get_rows == nullptr || p.cpy == nullptr || p.cpy->src[0]->view_offs != sizeof(float)) {
                 fprintf(stderr, "XRT: unexpected conv graph around %s\n", node->name);
                 return false;
             }
@@ -1872,7 +1890,7 @@ static bool xrt_qc_build_plan(const xrt_backend_context * ctx, struct ggml_cgrap
             }
         } else if (node->op == GGML_OP_GATED_DELTA_NET) {
             gdn_plan p;
-            p.get_rows = const_cast<ggml_tensor *>(xrt_qc_view_root(node->src[5]));
+            p.get_rows = xrt_qc_state_read(node->src[5]);
             const size_t y_bytes = size_t(node->src[2]->ne[1]) * XRT_QC_GDN_HEAD * sizeof(float);
             for (int j = 0; j < n_nodes; j++) {
                 ggml_tensor * m = cgraph->nodes[j];
@@ -1881,8 +1899,7 @@ static bool xrt_qc_build_plan(const xrt_backend_context * ctx, struct ggml_cgrap
                     p.cpy = m;
                 }
             }
-            if (p.get_rows == nullptr || p.get_rows->op != GGML_OP_GET_ROWS || xrt_rs_buffer_of(p.get_rows->src[0]) == nullptr ||
-                p.cpy == nullptr || ggml_nelements(p.get_rows->src[1]) != 1) {
+            if (p.get_rows == nullptr || p.cpy == nullptr) {
                 fprintf(stderr, "XRT: unexpected GDN graph around %s\n", node->name);
                 return false;
             }
@@ -2508,7 +2525,7 @@ static enum ggml_status xrt_qc_graph_compute_gdn(xrt_backend_context * ctx, stru
                     const ggml_tensor * w = conv->src[1];
                     const unsigned ch = unsigned(conv->ne[0]);
                     size_t src_within = 0, dst_within = 0;
-                    const auto & src_t = xrt_rs_at(p.get_rows->src[0], xrt_qc_state_row(p.get_rows), &src_within);
+                    const auto & src_t = xrt_rs_at(xrt_qc_state_src(p.get_rows), xrt_qc_state_row(p.get_rows), &src_within);
                     const auto & dst_t = xrt_rs_at(p.cpy->src[1], p.cpy->src[1]->data, &dst_within);
                     const unsigned s_src = unsigned(src_t.card + src_within / sizeof(float));
                     const unsigned s_dst = unsigned(dst_t.card + dst_within / sizeof(float));
@@ -2661,7 +2678,7 @@ static enum ggml_status xrt_qc_graph_compute_gdn(xrt_backend_context * ctx, stru
                 const unsigned hv = unsigned(v->ne[1]), hk = unsigned(q->ne[1]);
                 const size_t S = XRT_QC_GDN_HEAD;
                 size_t src_within = 0, dst_within = 0;
-                const auto & src_t = xrt_rs_at(p.get_rows->src[0], xrt_qc_state_row(p.get_rows), &src_within);
+                const auto & src_t = xrt_rs_at(xrt_qc_state_src(p.get_rows), xrt_qc_state_row(p.get_rows), &src_within);
                 const auto & dst_t = xrt_rs_at(p.cpy->src[1], p.cpy->src[1]->data, &dst_within);
                 if (!src_t.striped || !dst_t.striped || src_within % (XRT_QC_STATE_ROW * XRT_QC_STATE_PORTS) != 0 ||
                     dst_within % (XRT_QC_STATE_ROW * XRT_QC_STATE_PORTS) != 0) {

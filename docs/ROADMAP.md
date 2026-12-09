@@ -228,6 +228,7 @@ release was `b12602`. The build script can use it: `LLAMA_CPP_VERSION=b12602 scr
 | U5 | New L2 norm formula in the DeltaNet command | completed in the kernel source and in the emulator. The card needs a new bitstream. Estimated gain: 0.3 ms for each token |
 | U3 | Fused Qwen3.5 weights (`wqkv_z`, `ssm_beta_alpha_cat`) | open. Fewer and larger GEMV groups |
 | U4 | Measurement on the card | completed (2026-11-21, current bitstream). All checked operations agree, and the text is the same as on the CPU. `b12602` is 0.43–0.49 ms slower for each token than `b9972` (4B Q4_0: 30.29 tokens/s, `b9972`: 30.69). The bitstream does not have U5, so the backend uses two RMSNORM commands for each DeltaNet layer |
+| U6 | Backend on `b13119` | completed (2026-12-09) in the emulator and on the card. Emulator: 754 checked operations agree (850 without U5), 174 graph calls. Card: all checked operations agree, and the text is the same as on the CPU for the three test models. `b13119` is 0.8–1.1 ms slower for each token than `b9972` (tg128, 4B Q4_0: 30.09 tokens/s, `b9972`: 31.11) |
 
 Changes that were necessary for U1 and U2:
 
@@ -235,6 +236,12 @@ Changes that were necessary for U1 and U2:
 - a new graph-order patch for the new model builder (`llama.cpp/patches/b12602`)
 - the `FILL` operation on the recurrent state buffer
 - the `SCALE` operation after an `RMS_NORM`.
+
+Changes that were necessary for U6 (`b13119`):
+
+- a new graph-order patch (`llama.cpp/patches/b13119`). The LoRA scale arguments are not in the model builder
+- the state read in place. `b13119` reads a recurrent state as a view of the state buffer, not with `GET_ROWS`.
+  Without this change, the conv and the DeltaNet step run on the CPU, and the card is 3.3 times slower.
 
 **Cause of the missing fusions.** llama.cpp `b12602` calculates the L2 norm of q and k as `RMS_NORM` and `SCALE`.
 The backend did not accept this `SCALE`. The CPU calculated it. This divided each DeltaNet layer into five splits.

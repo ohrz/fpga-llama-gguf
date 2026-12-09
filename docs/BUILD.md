@@ -16,7 +16,7 @@ You need the two items to run on the card.
 | XRT | 2.26.0, upstream tag `202620.2.26.149` (commit `ca87dd5c`). Before 2026-11-21: commit `11169ba5` | headers and `libxrt_coreutil` for the build, `xocl` driver at run time. The two versions gave the same texts and the same speed (2026-11-21). After an XRT update, build the host programs again |
 | Vitis / Vivado / Vitis HLS | **2025.2** | only for the bitstream and the emulator |
 | OS / compiler | Ubuntu 24.04, GCC 13.3, CMake 3.28, Ninja 1.11, git | we did not test other Linux toolchains |
-| llama.cpp | `c92e806d1c81091c9035edce99c35374da1b465e` (release `b9972`) | `scripts/build_llama.sh` downloads this commit. `LLAMA_CPP_VERSION=b12602` selects commit `418fe97b5f01b11eeb89f30d8a0459433edbf1d2`, tested in the emulator and on the card |
+| llama.cpp | `c92e806d1c81091c9035edce99c35374da1b465e` (release `b9972`) | `scripts/build_llama.sh` downloads this commit. `LLAMA_CPP_VERSION=b12602` selects commit `418fe97b5f01b11eeb89f30d8a0459433edbf1d2`, `LLAMA_CPP_VERSION=b13119` selects commit `d2640767401fd480bd939b18209b460b57a648a4`. We tested the two releases in the emulator and on the card |
 
 1. Install the U50 platform and XRT. Use the Alveo U50 documentation of AMD.
 2. Make sure that XRT finds the card. `xbutil examine` must show the U50.

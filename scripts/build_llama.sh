@@ -17,8 +17,8 @@
 #                  too and GGML_XRT_EMULATE=1 runs everything without a card
 #   CMAKE_EXTRA    extra CMake arguments, e.g. "-DGGML_NATIVE=OFF -DGGML_AVX2=ON"
 #   LLAMA_CPP_REPO llama.cpp git URL                               (default https://github.com/ggml-org/llama.cpp)
-#   LLAMA_CPP_VERSION  llama.cpp release: b9972 (default; all measured values use it) or b12602 (tested with the
-#                  emulator and on the card; slower on the current bitstream)
+#   LLAMA_CPP_VERSION  llama.cpp release: b9972 (default; all measured values use it), b12602 (tested with the
+#                  emulator and on the card; slower on the current bitstream) or b13119 (December 2026)
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -31,7 +31,8 @@ VERSION=${LLAMA_CPP_VERSION:-b9972}
 case $VERSION in
     b9972)  LLAMA_CPP_COMMIT=c92e806d1c81091c9035edce99c35374da1b465e ;;
     b12602) LLAMA_CPP_COMMIT=418fe97b5f01b11eeb89f30d8a0459433edbf1d2 ;;
-    *) echo "unknown LLAMA_CPP_VERSION: $VERSION (b9972 or b12602)" >&2; exit 1 ;;
+    b13119) LLAMA_CPP_COMMIT=d2640767401fd480bd939b18209b460b57a648a4 ;;
+    *) echo "unknown LLAMA_CPP_VERSION: $VERSION (b9972, b12602 or b13119)" >&2; exit 1 ;;
 esac
 
 [ -f "$XRT/include/xrt/xrt_device.h" ] || { echo "XRT headers not found in $XRT (set XILINX_XRT)" >&2; exit 1; }

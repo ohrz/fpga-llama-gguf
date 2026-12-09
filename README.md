@@ -102,7 +102,8 @@ speed, refer to [docs/ROADMAP.md](docs/ROADMAP.md).
 
 The build script downloads llama.cpp at the commit above (release `b9972`). All values in the tables use this
 version. To build with release `b12602` (November 2026), set `LLAMA_CPP_VERSION=b12602`. We tested `b12602` in the
-emulator and on the card. On the card, `b12602` is 0.43–0.49 ms slower for each token than `b9972`. For the status,
+emulator and on the card. On the card, `b12602` is 0.43–0.49 ms slower for each token than `b9972`. Release `b13119`
+(December 2026, `LLAMA_CPP_VERSION=b13119`) is 0.8–1.1 ms slower for each token than `b9972`. For the status,
 refer to [docs/ROADMAP.md](docs/ROADMAP.md#35-newer-llamacpp).
 
 ## Quick start
@@ -206,7 +207,7 @@ The "Q4_0" files contain more than one format. The card calculates the Q4_0, Q8_
 | `fpga/src/` | HLS kernel `gemvqc16`, its HLS timing directives, the headers for the kernel and the host (weight layout, CPU reference) |
 | `fpga/connectivity.cfg` | HBM port assignment of the kernel for the linker |
 | `llama.cpp/overlay/` | ggml backend `ggml-xrt`, copied into the llama.cpp tree |
-| `llama.cpp/patches/` | patches to llama.cpp, applied in sequence. `b12602/` has the patches that are different for that release |
+| `llama.cpp/patches/` | patches to llama.cpp, applied in sequence. `b12602/` and `b13119/` have the patches that are different for these releases |
 | `scripts/` | `build_llama.sh` and `build_xclbin.sh` (the two build steps), `benchmark.sh` |
 | `docs/` | build guide, design description, roadmap, benchmark images |
 
