@@ -57,8 +57,8 @@ These figures assume 16-bit keys and values. The current system keeps this cache
 
 The U50 has 32 HBM channels of 256 MiB each. The total capacity is 8,192 MiB.
 The current kernel has 20 calculation units (engines). Each engine reads weights from one channel.
-The current backend requests 252 MiB per engine for weights (5,040 MiB total).
-This is a planning limit. The card tests used 250 MiB per engine.
+The backend reserves 252 MiB per engine for weights (5,040 MiB total).
+We tested this allocation on the card on 2026-12-20. The other card tests in this document used 250 MiB per engine.
 
 The kernel uses channel 17 for commands and activations. It uses channels 19, 21, 23 and 25 for state.
 Seven channels have no connection to the current kernel. Free space in these channels cannot extend a full weight buffer.

@@ -242,9 +242,7 @@ The build compiles `fpga/src/gemvqc16.cpp` as C++ with the Vitis HLS headers. Th
 the card. The emulator needs no bitstream and no card. It is slow: one to two minutes for each token of the 4B
 model. Use it to test the backend.
 
-The emulator defaults to 20 engines and 252 MiB arenas. The measured card runs used 250 MiB per engine.
-The current backend requests 252 MiB on the card, but this allocation is not yet verified.
-For 16 engines, add
+The emulator has 20 engines and 252 MiB arenas, as the card. For 16 engines, add
 `CMAKE_EXTRA=-DGGML_XRT_EMULATE_ENGINES=16` to the build command.
 
 ## 5. Fault isolation

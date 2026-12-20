@@ -1,13 +1,20 @@
 # Roadmap: faster decode and prompt
 
 **2026-12-19:** The next decode candidate combines 20 engines, no K-quants,
-two-phase DeltaNet and overlapping input loads. It targets 100 MHz. Before linking it, test the 252 MiB allocation
-and trace the output head with the reference bitstream. The new Q4 files
+two-phase DeltaNet and overlapping input loads. It targets 100 MHz. The new Q4 files
 use Q8_0 for the head and `ssm_out`, and Q4_0 for all `ffn_down` matrices instead of adding Q4_1 hardware.
 
-The time model and sequence below use the 2026-11-21 baseline (PCIe link at 5 GT/s). At 8 GT/s, the card reaches
-31.1 tokens/s for 4B Q4_0 (measured on 2026-12-09, refer to the [README](../README.md#results)). The
-values of open items are estimates. The measured values come from [DESIGN.md](DESIGN.md#4-time-for-each-token).
+**2026-12-20:** The checks on the card before the link are complete (reference bitstream):
+
+- The backend with 252 MiB for each engine operates. The 9B file without K-quants fits with its output head.
+- The new files reach 30.6 tokens/s (4B) and 19.2 tokens/s (9B). This is 1.5 % less than the usual Q4_0 files.
+- The trace shows all GEMV passes, with the output head, at 97–98 % of the ideal value.
+
+The next step is the link of the decode candidate. We did not start it.
+
+The time model and sequence below use the 2026-11-21 baseline (PCIe link at 5 GT/s, 32.6 ms). At 8 GT/s, the
+token time is 32.2 ms and the host part 4.2 ms (measured on 2026-12-20, refer to
+[DESIGN.md](DESIGN.md#4-time-for-each-token)). The values of open items are estimates.
 
 The data in this document have three sources:
 

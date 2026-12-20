@@ -12,7 +12,7 @@ Because of this, the card calculates the same model as the CPU.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmark-dark.png">
-  <img alt="Token generation speed, CPU only versus Alveo U50: 31.1 versus 15.9 tokens/s for Qwen3.5-4B Q4_0, 21.2 versus 10.8 for Q8_0, 19.4 versus 10.0 for Qwen3.5-9B Q4_0" src="docs/images/benchmark-light.png">
+  <img alt="Token generation speed, CPU only versus Alveo U50: 31.1 versus 15.6 tokens/s for Qwen3.5-4B Q4_0, 21.3 versus 10.7 for Q8_0, 19.5 versus 9.9 for Qwen3.5-9B Q4_0" src="docs/images/benchmark-light.png">
 </picture>
 
 ## Results
@@ -23,17 +23,21 @@ the card: AMD Ryzen Threadripper 1950X, 16 cores, no AVX-512.
 
 | Model (GGUF) | CPU only | Alveo U50 | Speed-up |
 | --- | --- | --- | --- |
-| Qwen3.5-4B Q4_0 | 15.87 | **31.11** | 1.96× |
-| Qwen3.5-4B Q8_0 | 10.75 | **21.23** | 1.97× |
-| Qwen3.5-9B Q4_0 | 9.98 | **19.40** | 1.94× |
+| Qwen3.5-4B Q4_0 | 15.64 | **31.10** | 1.99× |
+| Qwen3.5-4B Q8_0 | 10.72 | **21.26** | 1.98× |
+| Qwen3.5-9B Q4_0 | 9.94 | **19.46** | 1.96× |
+| Qwen3.5-4B Q4_0 without K-quants ¹ | 14.99 | **30.63** | 2.04× |
+| Qwen3.5-9B Q4_0 without K-quants ¹ | 9.35 | **19.16** | 2.05× |
+
+¹ Our own files: Q8_0 for the output head and `ssm_out`, Q4_0 for all `ffn_down` matrices. The next kernel needs such
+files (refer to [docs/ROADMAP.md](docs/ROADMAP.md)).
 
 The bitstream has 20 engines, a kernel clock of 94.8 MHz and an HBM clock of 347.9 MHz. All values use the direct
-register start of the kernel (refer to [docs/BUILD.md](docs/BUILD.md#43-direct-start)). We measured the CPU values in
-October 2026 on the same host with the same llama.cpp commit.
+register start of the kernel (refer to [docs/BUILD.md](docs/BUILD.md#43-direct-start)). We measured all
+values on 2026-12-20 on the same host with the same build of llama.cpp `b9972`.
 
-We measured the U50 values on 2026-12-09 with llama.cpp `b9972` and a PCIe link at 8 GT/s x8. The backend of this
-measurement had weight arenas of 250 MiB. The kernel source and the backend have newer changes that we did not measure
-on the card (refer to [docs/ROADMAP.md](docs/ROADMAP.md)).
+The PCIe link ran at 8 GT/s x8. The kernel source has newer changes that this bitstream does not have (refer to
+[docs/BUILD.md](docs/BUILD.md)).
 
 ### Performance history
 
@@ -41,13 +45,14 @@ All values are in tokens/s. We measured them on the same host with the same mode
 
 | Date | Change | Engines | Kernel / HBM clock | 4B Q4_0 | 4B Q8_0 | 9B Q4_0 |
 | --- | --- | --- | --- | --- | --- | --- |
-| – | CPU only (reference) | – | – | 15.87 | 10.75 | 9.98 |
+| – | CPU only (October 2026) | – | – | 15.87 | 10.75 | 9.98 |
 | 2026-10-07 | first pre-release | 16 | 96.1 MHz / – | 22.13 | 15.96 ¹ | 14.17 |
 | 2026-10-10 | fused commands, DeltaNet state in the chip | 16 | 100 MHz / 346.6 MHz | 24.17 | 18.31 | 15.88 |
 | 2026-11-07 | bitstream of 2026-10-10 with the current backend ² | 16 | 100 MHz / 346.6 MHz | 27.93 | 19.39 | 17.38 |
 | 2026-11-07 | `ssm_out` in the DeltaNet pass, sigmoid gate, cycle trace | 16 | 98.8 MHz / 395.1 MHz | 27.88 | 18.61 | 17.13 |
 | 2026-11-07 | 20 engines, output head on the card | 20 | 94.8 MHz / 347.9 MHz | 30.66 | 21.13 | 19.26 |
-| 2026-12-09 | same bitstream, PCIe link at 8 GT/s instead of 5 GT/s | 20 | 94.8 MHz / 347.9 MHz | **31.11** | **21.23** | **19.40** |
+| 2026-12-09 | same bitstream, PCIe link at 8 GT/s instead of 5 GT/s | 20 | 94.8 MHz / 347.9 MHz | 31.11 | 21.23 | 19.40 |
+| 2026-12-20 | same bitstream, weight arenas of 252 MiB instead of 250 MiB | 20 | 94.8 MHz / 347.9 MHz | **31.10** | **21.26** | **19.46** |
 
 ¹ 64 generated tokens.
 ² We did not isolate the cause of the difference to the row above.
@@ -188,17 +193,17 @@ The "Q4_0" files contain more than one format. The card calculates the Q4_0, Q8_
   weights stay in the repack format of the CPU. The backend restores the GGUF layout for its upload.
 - **No speed-up for small models.** For each layer, the attention goes back to the CPU. The launch time and the copy
   time are then larger than the gain. Qwen2.5-0.5B ran at 0.3–0.5× of the CPU speed.
-- **Model size.** The measured backend used 20 × 250 MiB. The current backend requests 20 × 252 MiB even with
-  the reference bitstream. Only the emulator has tested this increase. If allocation fails, the backend cannot start.
-  The original 9B Q4_0 model needs about 225 MiB for each engine with its head. A 9B Q8_0 model does not fit. If only
-  the output head does not fit, it stays on the CPU. The backend then shows `XRT Backend: output head on the CPU`.
+- **Model size.** The repacked weights must fit into the HBM arenas (20 × 252 MiB, tested on the card). The 9B Q4_0
+  model needs 225 MiB for each engine with its output head. The 9B file without K-quants needs 251 MiB. A 9B Q8_0
+  model does not fit. If only the output head does not fit, it stays on the CPU. The backend then shows `XRT Backend: output head on the CPU`.
 - **Formats.** The card supports Q4_0, Q8_0, Q5_K and Q6_K. Q4_1 and all other quantizations stay on the CPU. The
   matrix width must be a multiple of 128 (256 for K-quants) and a maximum of 16384.
 - **Numerics.** The results agree with the CPU in the tolerance, but they are not bit-identical. The card
   calculates each row exactly: integer products for each block, exact scale products, a fixed-point sum for each
   row and one rounding to FP32. The CPU kernels of ggml round in FP32 at each step.
 - **Text.** In a greedy test with 16 tokens, the text was the same as on the CPU for the two Q4_0 models.
-  Qwen3.5-4B Q8_0 had a different text from the third token. All checked operations were in the tolerance.
+  Qwen3.5-4B Q8_0 had a different text from the third token. The 4B file without K-quants had a different text in the
+  second half. All checked operations were in the tolerance.
 - **Hardware.** We tested one U50 in one host. The PCIe link of this host runs at 8 GT/s x8. We tested two XRT
   versions (refer to [docs/BUILD.md](docs/BUILD.md#1-prerequisites)). We did not test other platform versions or
   other cards.

@@ -176,20 +176,23 @@ With 16 engines (`GEMVQC16_ENGINES` 16), each engine port uses a channel pair `[
 
 We measured these values with `GGML_XRT_TIMING`. The values are the difference between a run with 72 tokens and a
 run with 8 tokens. Because of this, the upload of the weights is not part of the values. We used the reference
-bitstream (20 engines, kernel 94.8 MHz, HBM 347.9 MHz) and the direct start. The PCIe link ran at 5 GT/s x8
-(November 2026). At 8 GT/s, `llama-bench` gives 32.1 / 47.1 / 51.5 ms for each token.
+bitstream (20 engines, kernel 94.8 MHz, HBM 347.9 MHz) and the direct start. The PCIe link ran at 8 GT/s x8
+(2026-12-20).
 
 | Model | Time for each token (`llama-bench`) | Card busy | Weights for each token | Launches for each token | Card throughput |
 | --- | --- | --- | --- | --- | --- |
-| Qwen3.5-4B Q4_0 | 32.6 ms | 28.0 ms | 2.51 GB | 14 | 90 GB/s |
-| Qwen3.5-4B Q8_0 | 47.3 ms | 44.4 ms | 4.47 GB | 10 | 101 GB/s |
-| Qwen3.5-9B Q4_0 | 51.9 ms | 46.0 ms | 4.67 GB | 14 | 101 GB/s |
+| Qwen3.5-4B Q4_0 | 32.2 ms | 28.0 ms | 2.51 GB | 14 | 90 GB/s |
+| Qwen3.5-4B Q8_0 | 47.0 ms | 44.4 ms | 4.47 GB | 10 | 101 GB/s |
+| Qwen3.5-9B Q4_0 | 51.4 ms | 46.0 ms | 4.67 GB | 14 | 101 GB/s |
+| Qwen3.5-4B Q4_0 without K-quants | 32.6 ms | 30.0 ms | 2.81 GB | 10 | 94 GB/s |
+| Qwen3.5-9B Q4_0 without K-quants | 52.2 ms | 49.5 ms | 5.18 GB | 10 | 105 GB/s |
 
-The other time (3–6 ms) is host work: the attention core of the 8 attention layers, the four Q4_1 matrices,
-copies and the sampler.
+The other time (3–5 ms) is host work: the attention core of the 8 attention layers, the four Q4_1 matrices,
+copies and the sampler. The files without K-quants have no Q4_1 matrices. Because of this, they need 4 fewer launches
+and less host time.
 
 The 20 engines read a maximum of 20 × 64 B × 94.8 MHz = 121 GB/s. The cycle trace (`GGML_XRT_TRACE=1`) shows the
-GEMV passes at 96 % of this value. The other card time has these causes:
+GEMV passes, with the output head, at 97–98 % of this value. The other card time has these causes:
 
 - the DeltaNet steps: for 4B Q4_0, 5 ms for each token. The `ssm_out` stream hides 2 ms of this time.
 - the norms
