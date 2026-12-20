@@ -124,7 +124,7 @@ struct xrt_weight_key_hash {
 // repacked once (gemvqw_layout.h) into the 16 engine arenas at a common word offset; consecutive supported ggml
 // nodes become one command list with x and y in the activation buffer.
 static constexpr unsigned XRT_QC_ENGINES = 16;
-static constexpr size_t XRT_QC_ARENA_BYTES = 250ULL << 20;  // per engine port on a single HBM channel (256 MiB)
+static constexpr size_t XRT_QC_ARENA_BYTES = 252ULL << 20;  // per engine port on a single HBM channel (256 MiB)
 // Engine ports that span an HBM channel pair (HBM[2e:2e+1], 512 MiB) get 384 MiB; the rest of a pair holds the
 // activation/command buffer or one state buffer.
 static constexpr size_t XRT_QC_ARENA_BYTES_PAIR = 384ULL << 20;
@@ -2945,7 +2945,7 @@ static ggml_backend_t ggml_backend_xrt_dev_init_backend(ggml_backend_dev_t dev, 
             }
             return group;
         };
-        // Engine ports on single channels get 250 MiB arenas, ports on channel pairs 384 MiB. The arenas are
+        // Engine ports on single channels get 252 MiB arenas, ports on channel pairs 384 MiB. The arenas are
         // allocated first, so each starts at the bottom of its pair and the other buffers fit behind it.
         const xrt::xclbin xclbin(xclbin_path);
         // One weight port w<e> per engine (16 or 20).
@@ -2968,7 +2968,7 @@ static ggml_backend_t ggml_backend_xrt_dev_init_backend(ggml_backend_dev_t dev, 
             engine_bank_bytes = std::min(engine_bank_bytes, bytes);
         }
         ctx->qc_arena_bytes = engine_bank_bytes >= (512ULL << 20) ? XRT_QC_ARENA_BYTES_PAIR : XRT_QC_ARENA_BYTES;
-        if (engine_bank_bytes < ctx->qc_arena_bytes + (6ULL << 20)) {
+        if (engine_bank_bytes < ctx->qc_arena_bytes + (4ULL << 20)) {
             throw std::runtime_error("gemvqc16 engine memory bank too small for the weight arena");
         }
         for (unsigned e = 0; e < ctx->qc_engines; ++e) {

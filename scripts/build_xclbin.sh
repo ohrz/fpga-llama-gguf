@@ -11,6 +11,7 @@
 #   OUT             output directory           (default <repo>/build/xclbin)
 #   FREQ            kernel clock in MHz        (default 100; v++ lowers a clock automatically if its timing is not met)
 #   SYNTH_JOBS      Vivado synthesis jobs      (default 4)
+#   DEFINES         build switches of the kernel, e.g. "-DGEMVQ_HAS_K=0 -DGEMVQC_GDN_TWO_PHASE=1" (default none)
 #
 # The link needs a lot of memory: plan for 48 GB of RAM. Run it with a memory limit if the machine is shared, e.g.
 #   systemd-run --user --scope -p MemoryMax=48G -p MemorySwapMax=0 scripts/build_xclbin.sh
@@ -34,7 +35,7 @@ command -v v++ >/dev/null || { echo "v++ not on PATH after sourcing $VITIS_SETTI
 mkdir -p "$OUT"
 cd "$OUT"
 
-v++ -c -t hw --platform "$PLATFORM" -k gemvqc16 -I "$ROOT/fpga/src" \
+v++ -c -t hw --platform "$PLATFORM" -k gemvqc16 -I "$ROOT/fpga/src" ${DEFINES:-} \
     --hls.clock "${FREQ}000000:gemvqc16" --hls.pre_tcl "$ROOT/fpga/src/gemvqc16_timing.tcl" \
     -o gemvqc16.xo "$ROOT/fpga/src/gemvqc16.cpp" 2>&1 | tee compile.log
 

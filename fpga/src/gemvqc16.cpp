@@ -517,9 +517,14 @@ gemv_member member_of(const unsigned cmd[GEMVQC_CMD_WORDS]) {
     m.add = (cmd[1] & GEMVQC_GEMV_ADD) != 0;
     m.silu = false;
     m.c_w = m.c_src = m.c_dst = m.r_off = 0;
-    m.wpr = words_per_row(cmd[3] / 32U, m.format);
-    m.words = (m.rows / unsigned(E)) * m.wpr;
-    m.rem = m.rows % unsigned(E);
+    // Two registers split the divider, the words per row and their product into separate clocks: chained in one clock
+    // they were a critical path. The widths hold every valid command (gemv_valid checks the full words).
+    const ap_uint<17> rows = m.rows;
+    const ap_uint<13> per_engine = stage_reg(ap_uint<13>(rows / unsigned(E)));
+    const ap_uint<11> wpr = stage_reg(ap_uint<11>(words_per_row(ap_uint<10>(cmd[3] / 32U), m.format)));
+    m.wpr = wpr;
+    m.words = ap_uint<24>(per_engine * wpr);
+    m.rem = rows % unsigned(E);
     m.blocks = 1;
     m.bwords = m.words;
     m.bwpr = m.wpr;
@@ -868,14 +873,12 @@ void run_list(const ap_uint<512> * w0, const ap_uint<512> * w1, const ap_uint<51
                     pass.rms_eps = gemvqw_engine::bits_to_float(ext[5]);
                     step_y = cmd[7];
                     step_dst = ext[1];
-                    gdn_load(act, hv, hk, cmd[2], cmd[3], cmd[4], cmd[5], cmd[6], (ext[3] & GEMVQC_GDN_L2_QK) != 0,
-                             (ext[3] & GEMVQC_GDN_L2_SUM) != 0, gemvqw_engine::bits_to_float(ext[4]), gates, ext2[0],
-                             ext2[1], gdn_ka, gdn_kb, gdn_qb, gdn_v, gdn_decay, gdn_beta, buf_a);
                     // The gated norm runs in the pass: z and its weight come on chip with the other inputs.
-                    if (pass.gated) {
-                        gemvqc_ops::load_words(act + ext[7] / 16U, hv * SW, buf_b);
-                        gemvqc_ops::load_words(act + ext[6] / 16U, SW, buf_c);
-                    }
+                    gdn_load(act, hv, hk, cmd[2], cmd[3], cmd[4], cmd[5], cmd[6],
+                             (ext[3] & GEMVQC_GDN_L2_QK) != 0, (ext[3] & GEMVQC_GDN_L2_SUM) != 0,
+                             gemvqw_engine::bits_to_float(ext[4]), gates, ext2[0], ext2[1],
+                             pass.gated ? ext[7] : cmd[4], pass.gated ? ext[6] : cmd[4],
+                             gdn_ka, gdn_kb, gdn_qb, gdn_v, gdn_decay, gdn_beta, buf_a, buf_b, buf_c);
                     run = true;
                     advance = slots;
                     // The GEMV behind the step joins the pass unless its x or y touches the step's y.
@@ -915,11 +918,16 @@ void run_list(const ap_uint<512> * w0, const ap_uint<512> * w1, const ap_uint<51
                             status = int(c + 1);
                             run = false;
                         } else {
-                            m.blocks = rows / 256U;
-                            m.bwpr = words_per_row(8U, m.format);
-                            m.bwords = (m.rows / unsigned(E)) * m.bwpr;
-                            m.wpr = m.bwpr * m.blocks;
-                            m.words = (m.rows / unsigned(E)) * m.wpr;
+                            // Registers as in member_of; m.rows <= MAX_BLOCKED_ROWS * E and rows <= MAX_HEADS * S here.
+                            const ap_uint<10> per_engine = stage_reg(ap_uint<10>(ap_uint<17>(m.rows) / unsigned(E)));
+                            const ap_uint<4> bwpr = words_per_row(8U, m.format);
+                            const ap_uint<7> blocks = rows / 256U;
+                            const ap_uint<11> wpr = stage_reg(ap_uint<11>(bwpr * blocks));
+                            m.blocks = blocks;
+                            m.bwpr = bwpr;
+                            m.bwords = ap_uint<14>(per_engine * bwpr);
+                            m.wpr = wpr;
+                            m.words = ap_uint<21>(per_engine * wpr);
                             for (unsigned k = 0; k < GEMVQC_GROUP; ++k) mem[k] = m;
                             n = 1;
                             cols = rows;

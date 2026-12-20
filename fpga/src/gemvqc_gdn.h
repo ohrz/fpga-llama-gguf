@@ -352,23 +352,7 @@ void state_writer(vword * st_wr, gdn_pass pass, hls::stream<vword> & ws) {
 #endif
 static_assert(U == 4, "the GEMV pass of gemvqc16 is written out for four state ports");
 
-// Per-head scales of `heads` rows of 128 floats in buf (8 words each), exactly as the RMSNORM opcode (rownorm) does
-// it: sumsq16 per word, row_scale over the 8 word sums (newest first). l2: 1 / max(sqrt(sum), eps), with l2_sum
-// 1 / sqrt(sum + eps), else 1 / sqrt(mean + eps).
-void head_scales(const vword * buf, unsigned heads, float eps, bool l2, bool l2_sum, float * scale) {
-    float part[SW];
-#pragma HLS ARRAY_PARTITION variable=part complete
-    GDN_HEAD_SUM: for (unsigned i = 0; i < heads * SW; ++i) {
-#pragma HLS PIPELINE II=1
-        const vword w = buf[i];  // a copy, as in rownorm: the three users then share one sumsq16
-        part[i % SW] = gemvqc_ops::sumsq16(w);
-        if (i % SW == SW - 1U) {
-            scale[i / SW] = gemvqc_ops::row_scale(part[7], part[6], part[5], part[4], part[3], part[2], part[1], part[0],
-                                                  S, eps, l2, l2_sum);
-        }
-    }
-}
-static_assert(SW == 8, "head_scales passes eight word sums to row_scale");
+static_assert(SW == 8, "gdn_load passes eight word sums to row_scale");
 
 vword scale_word(const vword & w, float s, bool on) {
 #pragma HLS INLINE
@@ -380,67 +364,96 @@ vword scale_word(const vword & w, float s, bool on) {
     return out;
 }
 
-// Step inputs into the units' local copies (before the pass). q_off, k_off: H_k * 128 floats; v_off: H_v * 128
-// floats; g_off, beta_off: H_v floats. l2: q and k are L2-normalized per head on the way (ggml_l2_norm with
-// l2_eps, the arithmetic of the RMSNORM opcode with flags 3; with l2_sum x / sqrt(sum + l2_eps)). gates: g and beta are the raw projections; per head
-// beta = sigmoid(beta) and g = softplus(g + dt) * a (dt, a: H_v floats), the arithmetic of the UNARY, ADD and MUL
-// opcodes.
+// Step inputs into the units' local copies (before the pass); the arithmetic on them runs while the next input loads.
+// q_off, k_off: H_k * 128 floats; v_off: H_v * 128 floats; g_off, beta_off: H_v floats. l2: q and k are L2-normalized per
+// head on the way (ggml_l2_norm with l2_eps, the arithmetic of the RMSNORM opcode with flags 3: sumsq16 per word,
+// row_scale over the 8 word sums, newest first; with l2_sum x / sqrt(sum + l2_eps)). gates: g and beta are the raw
+// projections; per head beta = sigmoid(beta) and g = softplus(g + dt) * a (dt, a: H_v floats), the arithmetic of the
+// UNARY, ADD and MUL opcodes. z_off (H_v * 128 floats) and w_off (128 floats): inputs of the gated norm; a step
+// without it passes any valid offsets.
 void gdn_load(const vword * act, unsigned hv, unsigned hk, unsigned q_off, unsigned k_off, unsigned v_off,
               unsigned g_off, unsigned beta_off, bool l2, bool l2_sum, float l2_eps, bool gates, unsigned dt_off,
-              unsigned a_off,
-              vword ka[U][MAX_HEADS * SW],
-              vword kb[U][MAX_HEADS * SW], vword qb[U][MAX_HEADS * SW], vword v[U][MAX_HEADS * SW],
-              float decay[U][MAX_HEADS], float beta[U][MAX_HEADS], vword * buf_a) {
-    const unsigned kwords = hk * SW, vwords = hv * SW;
-    constexpr unsigned QK = 64;  // q and k words in buf_a from here, the gate words below
+              unsigned a_off, unsigned z_off, unsigned w_off,
+              vword ka[U][MAX_HEADS * SW], vword kb[U][MAX_HEADS * SW], vword qb[U][MAX_HEADS * SW],
+              vword v[U][MAX_HEADS * SW], float decay[U][MAX_HEADS], float beta[U][MAX_HEADS], vword * buf_a,
+              vword * zbuf, vword * wbuf) {
+    const unsigned kwords = hk * SW;
+    constexpr unsigned QK = 64;  // q words in buf_a, k words in wbuf from here (one read per buffer and clock)
     float hs[2 * MAX_HEADS];
-    gemvqc_ops::load_words(act + q_off / 16U, kwords, buf_a + QK);
-    gemvqc_ops::load_words(act + k_off / 16U, kwords, buf_a + QK + kwords);
-    if (l2) head_scales(buf_a + QK, 2U * hk, l2_eps, true, l2_sum, hs);
-    GDN_LOAD_QK: for (unsigned i = 0; i < kwords; ++i) {
+    float part[SW];
+#pragma HLS ARRAY_PARTITION variable=part complete
+    GDN_LOAD_HEADS: for (unsigned t = 0; t < 2U; ++t) {
+        const unsigned from = (t == 0 ? q_off : k_off) / 16U;
+        GDN_LOAD_HEAD_WORDS: for (unsigned i = 0; i < kwords; ++i) {
 #pragma HLS PIPELINE II=1
-        const vword q = scale_word(buf_a[QK + i], hs[i / SW], l2);
-        const vword k = scale_word(buf_a[QK + kwords + i], hs[hk + i / SW], l2);
-        for (unsigned u = 0; u < U; ++u) {
-#pragma HLS UNROLL
-            qb[u][i] = q;
-            ka[u][i] = k;
-            kb[u][i] = k;
+            const vword w = act[from + i];
+            if (t == 0) {
+                buf_a[QK + i] = w;
+            } else {
+                wbuf[QK + i] = w;
+            }
+            part[i % SW] = gemvqc_ops::sumsq16(w);
+            if (i % SW == SW - 1U) {
+                hs[t * MAX_HEADS + i / SW] = gemvqc_ops::row_scale(part[7], part[6], part[5], part[4], part[3], part[2],
+                                                                   part[1], part[0], S, l2_eps, true, l2_sum);
+            }
         }
     }
-    GDN_LOAD_V: for (unsigned i = 0; i < vwords; ++i) {
+    GDN_LOAD_V: for (unsigned i = 0; i < hv * SW; ++i) {
 #pragma HLS PIPELINE II=1
         const vword vw = act[v_off / 16U + i];
+        const unsigned h = (i / SW) % MAX_HEADS;
+        const vword q = scale_word(buf_a[QK + i], hs[h], l2);
+        const vword k = scale_word(wbuf[QK + i], hs[MAX_HEADS + h], l2);
         for (unsigned u = 0; u < U; ++u) {
 #pragma HLS UNROLL
             v[u][i] = vw;
+            if (i < kwords) {
+                qb[u][i] = q;
+                ka[u][i] = k;
+                kb[u][i] = k;
+            }
         }
     }
+    // Two words of g, beta, dt and a each, then the norm weight: single reads, one per clock, share one round trip.
     const unsigned gwords = (hv + 15U) / 16U;
-    gemvqc_ops::load_words(act + g_off / 16U, gwords, buf_a);
-    gemvqc_ops::load_words(act + beta_off / 16U, gwords, buf_a + gwords);
-    if (gates) {
-        gemvqc_ops::load_words(act + dt_off / 16U, gwords, buf_a + 2U * gwords);
-        gemvqc_ops::load_words(act + a_off / 16U, gwords, buf_a + 3U * gwords);
-    }
-    GDN_LOAD_GATE: for (unsigned h = 0; h < hv; ++h) {
+    const unsigned from[4] = {g_off / 16U, beta_off / 16U, dt_off / 16U, a_off / 16U};
+#pragma HLS ARRAY_PARTITION variable=from complete
+    GDN_LOAD_G: for (unsigned i = 0; i < 2U * SW; ++i) {
 #pragma HLS PIPELINE II=1
-        const float gr = word_lane_float(buf_a[h / 16U], h % 16U), br = word_lane_float(buf_a[gwords + h / 16U], h % 16U);
-        const float dt = word_lane_float(buf_a[2U * gwords + h / 16U], h % 16U);
-        const float a = word_lane_float(buf_a[3U * gwords + h / 16U], h % 16U);
-        const float gv = gates ? gemvqc_ops::add_mul_f(
-                                     gemvqc_ops::unary_f(gemvqc_ops::UNARY_SOFTPLUS, gemvqc_ops::add_mul_f(gr, dt, false)), a, true)
-                               : gr;
-        const float d = hls::expf(gv);
-        const float bt = gates ? gemvqc_ops::unary_f(gemvqc_ops::UNARY_SIGMOID, br) : br;
-        for (unsigned u = 0; u < U; ++u) {
+        const unsigned t = (i / 2U) % 4U, j = i % 2U;
+        if (i >= SW) {
+            wbuf[i - SW] = act[w_off / 16U + i - SW];
+        } else if (j < gwords && (gates || t < 2U)) {
+            buf_a[i] = act[from[t] + j];
+        }
+    }
+    // Per head eight words of z; its four gate values are read in the first four clocks.
+    float gr = 0.0f, br = 0.0f, dt = 0.0f, a = 0.0f;
+    GDN_LOAD_Z: for (unsigned i = 0; i < hv * SW; ++i) {
+#pragma HLS PIPELINE II=1
+        zbuf[i] = act[z_off / 16U + i];
+        const unsigned h = i / SW, t = i % SW;
+        const float x = word_lane_float(buf_a[(t % 4U) * 2U + h / 16U], h % 16U);
+        if (t == 0) gr = x;
+        if (t == 1U) br = x;
+        if (t == 2U) dt = x;
+        if (t == 3U) a = x;
+        if (t == 4U) {
+            const float gv = gates ? gemvqc_ops::add_mul_f(
+                                         gemvqc_ops::unary_f(gemvqc_ops::UNARY_SOFTPLUS, gemvqc_ops::add_mul_f(gr, dt, false)), a, true)
+                                   : gr;
+            const float d = hls::expf(gv);
+            const float bt = gates ? gemvqc_ops::unary_f(gemvqc_ops::UNARY_SIGMOID, br) : br;
+            for (unsigned u = 0; u < U; ++u) {
 #pragma HLS UNROLL
-            decay[u][h] = d;
-            beta[u][h] = bt;
+                decay[u][h] = d;
+                beta[u][h] = bt;
+            }
         }
     }
 }
-static_assert(4 * ((MAX_HEADS + 15) / 16) <= 64, "the gate words must fit below the q/k words in buf_a");
+static_assert(MAX_HEADS <= 32 && SW == 8, "the gate words: two per vector, eight in all");
 
 // The step's y as words, head by head, while the step runs: unit u gives rows j = u (mod U) of every head in order,
 // so four values per clock fill a word's lanes 4 (j % 16 / 4) + u. gated: instead of y, per head

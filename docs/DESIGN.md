@@ -27,7 +27,7 @@ flowchart TD
     EW["Element-wise unit: norm, add, mul, unary, RoPE"]
   end
   subgraph MEM["HBM2: 8 GB"]
-    W["w0..w19: weights, 20 x 250 MiB"]
+    W["w0..w19: weights, 20 x 252 MiB"]
     ACT["act: activations 64 MiB, cmds: 4 KiB"]
     ST["st0..st3: DeltaNet states"]
   end
@@ -131,8 +131,8 @@ layout with `gemvqw_layout.h`. The kernel reads the same layout.
 
 | Port | HBM | Content |
 | --- | --- | --- |
-| `w0`..`w15` | even channels `2e` | weights of engine `e` (arena of 250 MiB) |
-| `w16`..`w19` | channels 1, 3, 5, 7 | weights of engines 16–19 (arena of 250 MiB) |
+| `w0`..`w15` | even channels `2e` | weights of engine `e` (arena of 252 MiB) |
+| `w16`..`w19` | channels 1, 3, 5, 7 | weights of engines 16–19 (arena of 252 MiB) |
 | `act` | channel 17 | activation buffer: inputs, results, resident FP32 weights, convolution states (64 MiB) |
 | `act_rd` | channel 17 | second read port on the same buffer, for the convolution epilog while the pass writes `act` |
 | `cmds` | channel 17 | command list (4 KiB) |
@@ -176,7 +176,8 @@ With 16 engines (`GEMVQC16_ENGINES` 16), each engine port uses a channel pair `[
 
 We measured these values with `GGML_XRT_TIMING`. The values are the difference between a run with 72 tokens and a
 run with 8 tokens. Because of this, the upload of the weights is not part of the values. We used the reference
-bitstream (20 engines, kernel 94.8 MHz, HBM 347.9 MHz) and the direct start.
+bitstream (20 engines, kernel 94.8 MHz, HBM 347.9 MHz) and the direct start. The PCIe link ran at 5 GT/s x8
+(November 2026). At 8 GT/s, `llama-bench` gives 32.1 / 47.1 / 51.5 ms for each token.
 
 | Model | Time for each token (`llama-bench`) | Card busy | Weights for each token | Launches for each token | Card throughput |
 | --- | --- | --- | --- | --- | --- |
@@ -196,7 +197,7 @@ GEMV passes at 96 % of this value. The other card time has these causes:
 
 ## 5. Limits of the design
 
-- **Area.** The routed kernel uses 64 % of the LUTs and 78 % of the DSPs of the user budget. A variant with 32
+- **Area.** The routed kernel uses 64 % of the LUTs and 94 % of the DSPs in the dynamic region. A variant with 32
   engines did not route. The LUTs limit the routing more than the DSPs.
 - **Bandwidth.** The HBM can supply 2.5 times the bandwidth that the 20 engine ports use. More engines do not fit.
   An engine port moves 6.1 GB/s. Published measurements report 12.9 to 13.2 GB/s for one HBM channel. We did not

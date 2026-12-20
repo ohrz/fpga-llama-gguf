@@ -1,6 +1,12 @@
 # Roadmap: faster decode and prompt
 
-This document gives the status of 2026-11-21. It gives the possible changes, their cost and their sequence. The
+**2026-12-19:** The next decode candidate combines 20 engines, no K-quants,
+two-phase DeltaNet and overlapping input loads. It targets 100 MHz. Before linking it, test the 252 MiB allocation
+and trace the output head with the reference bitstream. The new Q4 files
+use Q8_0 for the head and `ssm_out`, and Q4_0 for all `ffn_down` matrices instead of adding Q4_1 hardware.
+
+The time model and sequence below use the 2026-11-21 baseline (PCIe link at 5 GT/s). At 8 GT/s, the card reaches
+31.1 tokens/s for 4B Q4_0 (measured on 2026-12-09, refer to the [README](../README.md#results)). The
 values of open items are estimates. The measured values come from [DESIGN.md](DESIGN.md#4-time-for-each-token).
 
 The data in this document have three sources:
@@ -8,7 +14,7 @@ The data in this document have three sources:
 | Mark | Source |
 | --- | --- |
 | measured | a measurement on the card |
-| HLS | a high-level synthesis report or a C++ model test without the card (2026-11-21) |
+| HLS | a high-level synthesis report or a C++ model test without the card |
 | reported | a value from a publication. We did not measure it |
 
 ## 1. Completed changes
@@ -58,7 +64,8 @@ larger gain, the bandwidth must increase.
 
    Qwen3.5-4B Q4_0 needs 4.4 GMAC for each token. At the streaming limit, 88 % of the multipliers are busy. For
    this reason, more bandwidth needs more multipliers or a higher engine clock.
-4. **Area.** The kernel uses 78 % of the DSPs and 64 % of the LUTs. The HBM-side SLR is the limit for the routing.
+4. **Area.** The kernel uses 4,611 DSPs (78 % of the device, 94 % of the 4,920 sites in the dynamic region)
+   and 64 % of the LUTs in the dynamic region. The HBM-side SLR is the limit for the routing.
    A test build with 2 % more LUTs did not route.
 5. **Clock.** The kernel runs at 94.8 MHz. The worst paths are in the DeltaNet stages and in the command loop
    (17–23 logic levels). They are not in the engines (refer to section 3.3). The HBM interconnect of the platform
@@ -110,6 +117,11 @@ The default kernel does not change: its HLS estimate is the same as before.
   the rows to the HBM. This occurs in the passes after the step, next to the engines. The write-back of a step is
   complete before the kernel loads the next step.
 - **Commands.** The command list is the same. The backend does not change.
+
+**Step inputs (2026-12-19).** The kernel now does the calculations on the inputs of a DeltaNet step while it loads the
+next input. In the RTL co-simulation (16 value heads), the time before the pass decreased from 1331 to 806 cycles. For
+the model size (32 value heads), we estimate 730 fewer cycles for each step. This is 0.18 ms for each token at
+100 MHz. The HLS estimate is 1,577 fewer LUTs and 22 more DSPs. We did not measure this on the card.
 
 Results:
 
@@ -173,14 +185,13 @@ The host needs 3–6 ms for each token (refer to [DESIGN.md](DESIGN.md#4-time-fo
 
   The target is 900–1000 fewer DSPs outside the engines. The known candidates give 400–600 DSPs.
 
-  Status (kernel source, HLS estimate, no bitstream): the kernel has 758 fewer DSPs (4025 to 3267). The results
-  have the same bits.
-  - Each engine has 86 DSPs instead of 120 (−680 DSPs for 20 engines). One DSP multiplier calculates the sum of
-    two 4-bit weight products. The K-quant scale products and the FP16 scale products use the same two multipliers
-    in each lane.
-  - The DeltaNet load and the norms share one unit for the sum of squares (−78 DSPs).
-  - The LUT estimate increases by 72,000 (+9 %): about 3,800 for each engine. We do not know the LUT count after
-    routing.
+  Status (2026-12-19): the first part was in the kernel source from 2026-11-21. It decreased the DSPs from 4025 to
+  3267, but it increased the LUTs by 72,000 (HLS estimate). The LUTs limit the routing. Because of this, the engines
+  are again in the earlier form. The release of 2026-12-09 is the last version with the C5 engines.
+  - The DeltaNet load and the norms continue to share one unit for the sum of squares.
+  - The build switch `GEMVQ_HAS_K=0` removes the K-quant path. It decreases the DSPs from 4025 to 3224 and the LUTs
+    from 792,000 to 659,000 (HLS estimate, 20 engines). With A7, the values were 3580 DSPs and 683,000 LUTs
+    before the load change. With A7 and overlapping loads, HLS reports 3602 DSPs and 681,416 LUTs.
   - Not done: the host metadata, the shared unit for exp, div, sqrt and log, and the two kernels.
 
 HLS results for one engine (`xcu50`, estimates before implementation):
@@ -295,6 +306,11 @@ layer of a prompt. This is the reason for the different number of checked operat
 
 ## 4. Changes for the prompt
 
+A separate batch-eight Q8 prototype for the prompt is not part of the release. It has its own P0–P7 labels.
+Individual FFNs and resident matrices ran on the card. The full model ran natively, not on the card.
+For one U50, keep CPU prompt processing and the decode bitstream: the estimated prompt saving does not
+offset slower decode in the prototype for 512 prompt and 128 generated tokens.
+
 | ID | Change | Status |
 | --- | --- | --- |
 | P0 | Q4_0 weights stay in the CPU repack buffer. The backend restores the GGUF rows for the upload | completed. pp512 on the card host: 62.6 / 58.3 / 34.8 tokens/s (CPU only 63.7 / 55.4 / 35.2) |
@@ -310,7 +326,7 @@ layer of a prompt. This is the reason for the different number of checked operat
 | current | 20 engines, 94.8 MHz (measured) | 32.6 ms | 30.7 |
 | 1 | U4: measure llama.cpp `b12602` on the card (U2 is complete) | 33.0 ms (measured, +0.43 ms) | 30.3 |
 | 2 | C1: measure the port bandwidth | as current | as current |
-| 3 | C5: area reduction, target ≤ 3300 DSPs (kernel source: 3267 DSPs, HLS estimate) | as current | as current |
+| 3 | Area reduction: kernel without the K-quant path (3224 DSPs, 659,000 LUTs, HLS estimate) | as current | as current |
 | 4 | A7 two-phase DeltaNet step, B3 Q4_1 on the card | ≈ 29.6 ms | ≈ 34 |
 | 5 | Two kernels, then C2: two times the bandwidth for Q4_0 and Q8_0 | ≈ 21.6 ms | ≈ 46 |
 | 5 (alternative) | Two kernels, then C6 at 190 MHz: two times the bandwidth for all formats | ≈ 18.6 ms | ≈ 54 |

@@ -95,7 +95,7 @@ Data of the reference build:
 | --- | --- |
 | Duration | 3–4 hours on a desktop CPU with 16 cores (synthesis with 4 jobs, implementation with 1 job) |
 | Memory | 48 GB RAM recommended |
-| Resources after routing (part of the user budget) | 461 k LUT (64 %), 4,611 DSP (78 %), 849 BRAM (73 %), 185 URAM (29 %) |
+| Resources after routing (dynamic region) | 461 k LUT (64 %), 4,611 DSP (94 % of 4,920), 849 BRAM (73 %), 185 URAM (29 %) |
 | Kernel clock | 94.8 MHz (requested 100 MHz, worst slack −0.542 ns in the DeltaNet stages and the command loop) |
 | HBM clock (`hbm_aclk`) | 347.9 MHz (platform value 450 MHz, paths in the HBM interconnect of the platform) |
 
@@ -104,10 +104,10 @@ Data of the reference build:
 - If a clock does not meet the timing, `v++` decreases it. The file `gemvqc16.xclbin.info` shows the final clocks
   (section *Scalable Clocks*: `DATA_CLK` is the kernel clock, `hbm_aclk` the HBM clock). The script also shows them.
   A new run can give different clocks. The README values come from the bitstream with 94.8 MHz and 347.9 MHz.
-- The kernel source has two changes that this bitstream does not have:
+- The kernel source includes changes that this bitstream does not have:
+  - calculations on DeltaNet inputs overlap with the memory reads
   - the new L2 norm in the DeltaNet command (refer to [ROADMAP.md](ROADMAP.md#35-newer-llamacpp))
-  - the area reduction C5: 3267 DSPs instead of 4025, 72,000 more LUTs (HLS estimate). The results have the same
-    bits.
+  - more registers in the command loop. One of the worst timing paths of this bitstream was there.
 
   We tested these changes in the C simulation and in the emulator. We did not build a bitstream with them.
 - The DeltaNet units use 8 floating-point lanes (`GEMVQC_GDN_LANES` in `fpga/src/gemvqc_gdn.h`). 16 lanes give
@@ -120,12 +120,13 @@ Data of the reference build:
   We tested this variant in the C simulation, in the RTL co-simulation and in the emulator. We did not build a
   bitstream with it. Refer to [ROADMAP.md](ROADMAP.md), item A7.
 - The K-quant path is a build switch (`GEMVQ_HAS_K` in `fpga/src/gemvqw.h`, default 1). With 0, the kernel runs
-  only Q4_0 and Q8_0. It does not run Q5_K, Q6_K or the Q8_K activations. This saves 720 DSPs and 126,000 LUTs
-  before C5, and 320 DSPs and 137,000 LUTs with C5 (HLS estimate, 20 engines). The feature word tells the backend,
-  which then runs K-quant matrices on the CPU. Thus the output head (Q6_K in the GGUF files) also runs on the CPU,
-  unless the GGUF file has a Q4_0 or Q8_0 head.
+  only Q4_0 and Q8_0. It does not run Q5_K, Q6_K or the Q8_K activations. This saves about 800 DSPs and
+  133,000 LUTs (HLS comparison before the DeltaNet load change, 20 engines, two-phase off). The feature word tells the backend, which then runs K-quant matrices on
+  the CPU. In the Q4_0 files of this document, these are the output head (Q6_K) and `ssm_out` (Q5_K). Use a GGUF file
+  with Q8_0 or Q4_0 for these matrices.
 
-  We tested this variant in the C simulation. We did not build a bitstream with it.
+  We tested the combination with two-phase DeltaNet in C simulation, RTL co-simulation and the emulator.
+  We did not build a bitstream with it.
 
 HBM connections (`fpga/connectivity.cfg`):
 
@@ -241,7 +242,9 @@ The build compiles `fpga/src/gemvqc16.cpp` as C++ with the Vitis HLS headers. Th
 the card. The emulator needs no bitstream and no card. It is slow: one to two minutes for each token of the 4B
 model. Use it to test the backend.
 
-The emulator has 20 engines and 250 MiB arenas, as the card. For 16 engines, add
+The emulator defaults to 20 engines and 252 MiB arenas. The measured card runs used 250 MiB per engine.
+The current backend requests 252 MiB on the card, but this allocation is not yet verified.
+For 16 engines, add
 `CMAKE_EXTRA=-DGGML_XRT_EMULATE_ENGINES=16` to the build command.
 
 ## 5. Fault isolation
@@ -252,7 +255,7 @@ The emulator has 20 engines and 250 MiB arenas, as the card. For 16 engines, add
 | `XRT Backend: cannot initialize device 0` | The host does not find the card. Check `xbutil examine`, the `xocl` driver and the permissions |
 | `XRT Backend: initialization failed ... xclbin` | The path in `GGML_XRT_XCLBIN` is wrong, or the bitstream is for a different platform |
 | `engine memory bank too small for the weight arena` | The HBM connections of the bitstream are different from `fpga/connectivity.cfg` |
-| `weight arenas full at tensor ...` | The offloaded weights of the model are larger than the 20 × 250 MiB arenas |
+| `weight arenas full at tensor ...` | The offloaded weights of the model are larger than the 20 × 252 MiB arenas |
 | `XRT Backend: output head on the CPU` | The output head does not fit next to the layers. The output head runs on the CPU (slower, but correct) |
 | `ert_disable=1 and another xclbin is loaded` | Set `ert_disable` to 0 before you load a different bitstream |
 | `GGML_XRT_DIRECT_START needs ert_disable=1` | Load the bitstream first. Then set `ert_disable` to 1 (refer to section 4.3) |
@@ -261,5 +264,6 @@ The emulator has 20 engines and 250 MiB arenas, as the card. For 16 engines, add
 | `v++ ... ERROR ... platform` | `PLATFORM` is not the `.xpfm` file of the development platform |
 | Kernel clock below 100 MHz or `hbm_aclk` below 450 MHz after the link | `v++` decreased a clock to meet the timing (refer to section 3). Check `gemvqc16.xclbin.info` |
 
-We measured the README values on a host with a PCIe link at 5 GT/s x8. The U50 supports Gen3 x16. A Gen3 x16 link
-makes the first upload of the weights faster. It does not change the token speed.
+We measured the README values on a host with a PCIe link at 8 GT/s x8. The U50 supports Gen3 x16. A faster link
+makes the first upload of the weights faster. It has a small effect on the token speed: the change from 5 GT/s to
+8 GT/s gave 0.6–1.2 % more tokens/s.
