@@ -13,7 +13,7 @@ Because of this, the card calculates the same model as the CPU.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmark-dark.png">
-  <img alt="Token generation speed, CPU only versus Alveo U50: 38.0 versus 15.0 tokens/s for Qwen3.5-4B Q4_0 without K-quants, 25.5 versus 10.7 for Qwen3.5-4B Q8_0, 22.3 versus 9.4 for Qwen3.5-9B Q4_0 without K-quants" src="docs/images/benchmark-light.png">
+  <img alt="Token generation speed, CPU only versus Alveo U50: 38.0 versus 15.0 tokens/s for Qwen3.5-4B Q4_0 without K-quants, 25.5 versus 10.7 for Qwen3.5-4B Q8_0, 22.3 versus 9.3 for Qwen3.5-9B Q4_0 without K-quants" src="docs/images/benchmark-light.png">
 </picture>
 
 ## Results
@@ -26,7 +26,7 @@ the card: AMD Ryzen Threadripper 1950X, 16 cores, no AVX-512.
 | --- | --- | --- | --- |
 | Qwen3.5-4B Q4_0 without K-quants ¹ | 14.99 | **37.98** | 2.53× |
 | Qwen3.5-4B Q8_0 | 10.72 | **25.46** | 2.37× |
-| Qwen3.5-9B Q4_0 without K-quants ¹ | 9.35 | **22.30** | 2.38× |
+| Qwen3.5-9B Q4_0 without K-quants ¹ | 9.35 | **22.30** | 2.39× |
 
 With the two-stage output head (`GGML_XRT_HEAD_RESCORE=256`), the card is faster: **41.27**, **26.83** and **24.19**
 tokens/s. This option is an approximation. It is off by default (refer to
