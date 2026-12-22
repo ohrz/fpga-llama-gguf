@@ -79,8 +79,8 @@
 //             optionally with GEMVQC_GEMV_ADD and its ADD (whose residual must not overlap the step's output). It runs
 //             in the step's pass on 256-column blocks as the heads come out of the step, so it ends shortly after
 //             the step. Its weights are in the column-blocked layout (gemvqw_layout::repack with block_cols 256):
-//             per engine all its rows of columns 0..255, then of columns 256..511, ... The results are the bits of
-//             the same commands run one by one.
+//             per engine all its rows of columns 0..255, then of columns 256..511, ..., with shared_scales (feature
+//             word 2 bit 3). The results are the bits of the same commands run one by one.
 //   STATE_LOAD [9, H_v, src_row, 0, 0, 0, 0, 0]  starts reading the state of the next GDN step (same H_v and
 //             src_row) into the chip while the following GEMVs run. Optional: without it, or if it does not
 //             match, the GDN step reads its state itself.
@@ -134,11 +134,12 @@
 // bit 15 GDN_WITH_OUT and the gated norm in the step's pass (z read when the step starts)
 #define GEMVQC_FEATURES (0x6B51FFF8U | (GEMVQ_HAS_K ? 1U : 0U) | (GEMVQ_HAS_Q6_K ? 2U : 0U) | (GEMVQ_HAS_Q4_1 ? 4U : 0U))
 // 0x6B52 marker | bit 0 SILU_MUL with the sigmoid flag and strided g | bit 1 GDN_L2_SUM |
-// bit 2 two-phase GDN step (GEMVQC_GDN_TWO_PHASE, see gemvqc_gdn.h; the commands are the same)
+// bit 2 two-phase GDN step (GEMVQC_GDN_TWO_PHASE, see gemvqc_gdn.h; the commands are the same) |
+// bit 3 the column-blocked weights of GDN_WITH_OUT have shared scale words (gemvqw_layout::repack with shared_scales)
 #ifndef GEMVQC_GDN_TWO_PHASE
 #define GEMVQC_GDN_TWO_PHASE 0
 #endif
-#define GEMVQC_FEATURES2 (0x6B520003U | (GEMVQC_GDN_TWO_PHASE ? 4U : 0U))
+#define GEMVQC_FEATURES2 (0x6B52000BU | (GEMVQC_GDN_TWO_PHASE ? 4U : 0U))
 #define GEMVQC_SILU_MUL_SIGMOID 1U
 extern "C" int gemvqc16(const ap_uint<512> * w0, const ap_uint<512> * w1, const ap_uint<512> * w2,
                         const ap_uint<512> * w3, const ap_uint<512> * w4, const ap_uint<512> * w5,

@@ -28,16 +28,15 @@ float bits_to_float(uint32_t bits) {
     return c.value;
 }
 
-// roundf(|v|) from the FP32 bits of v (|v| < 2^23, half away from zero): exact like truncating, subtracting and
-// comparing in FP32, without a float-to-int, an int-to-float and a subtraction per lane.
+// roundf(|v|) from the FP32 bits of v (|v| < 256, half away from zero): floor(2|v|) needs only the upper 9 bits of the
+// significand, and (floor(2|v|) + 1) / 2 rounds it, so one 9-bit shift replaces an FP32 round, compare and subtract.
 uint32_t round_magnitude(uint32_t bits) {
 #pragma HLS INLINE
     const uint32_t exponent = (bits >> 23) & 0xffU;
     if (exponent < 126U) return 0U;  // |v| < 0.5
-    const uint32_t shift = 150U - exponent, mantissa = (bits & 0x7fffffU) | 0x800000U;
-    const uint32_t q = mantissa >> shift, rem = mantissa & ((uint32_t(1) << shift) - 1U);
-    const uint32_t half = uint32_t(1) << (shift - 1U);
-    return q + (rem >= half ? 1U : 0U);
+    const ap_uint<9> top = (ap_uint<1>(1), ap_uint<8>(bits >> 15));
+    const ap_uint<4> shift = ap_uint<4>(134U - exponent);  // 0..8 for 0.5 <= |v| < 256
+    return (uint32_t(top >> shift) + 1U) >> 1;
 }
 
 ap_uint<16> fp32_to_fp16(float value) {
@@ -79,11 +78,13 @@ ap_uint<16> fp32_to_fp16(float value) {
 typedef ap_uint<1024> xq_word;
 typedef ap_uint<128> xs_word;
 constexpr unsigned XWORDS = MAX_COLS / 128;
-// One broadcast word of the activation chain (packed to 1152 bits by the stream).
+// One beat of the activation chain: one activation block and its 32-bit lane of the xs word (288 bits). The
+// quantizers finish a block every two cycles, so four beats per word do not slow them down.
 struct xmsg {
-    xq_word q;
-    xs_word s;
+    ap_uint<256> q;
+    ap_uint<32> s;
 };
+constexpr unsigned XBEATS = 4;  // beats per xq_word / xs_word, block 0 first
 
 float word_lane_float(const ap_uint<512> & word, unsigned lane) {
 #pragma HLS INLINE
@@ -140,13 +141,13 @@ void quantize_x_impl(const ap_uint<512> * x, unsigned blocks, xq_word (*local_xq
         const ap_uint<16> scale_half = fp32_to_fp16(scale);
         const uint32_t lane = q8_1 ? uint32_t(scale_half) | (uint32_t(fp32_to_fp16(float(quant_sum) * scale)) << 16)
                                    : float_to_bits(half_bits_to_float(scale_half));
-        // Shift registers: after four blocks block 0 sits at the lowest position.
-        pending_q = (pending_q >> 256) | (xq_word(packed) << 768);
-        pending_s = (pending_s >> 32) | (xs_word(lane) << 96);
-        if ((block & 3U) == 3U) {
-            if (CHAIN) {
-                link.write(xmsg{pending_q, pending_s});
-            } else {
+        if (CHAIN) {
+            link.write(xmsg{packed, ap_uint<32>(lane)});
+        } else {
+            // Shift registers: after four blocks block 0 sits at the lowest position.
+            pending_q = (pending_q >> 256) | (xq_word(packed) << 768);
+            pending_s = (pending_s >> 32) | (xs_word(lane) << 96);
+            if ((block & 3U) == 3U) {
                 for (int e = 0; e < N; ++e) {
 #pragma HLS UNROLL
                     local_xq[e][block / 4U] = pending_q;
@@ -168,7 +169,9 @@ void quantize_x(const ap_uint<512> * x, unsigned blocks, xq_word (*local_xq)[XWO
 // the largest magnitude (the first one on ties) gives iscale = -127 / max, q = min(127, nearest_int(iscale * x)),
 // round half to even through the FP32 addition of 1.5 * 2^23, and d = 1 / iscale (all zero for a zero block).
 // local_xq as for Q8_0 (128 activations per word, element e of the word at bits 8e..8e+7); local_xs per word:
-// bits 31:0 the super-block's d (FP32), bits 32+16k..47+16k the sum of the 32 quants of block k of the word.
+// bits 31:0 the super-block's d (FP32), 16 bits from k_sum_lsb(k) on the sum of the 32 quants of block k of the word.
+// Lane j (32 bits) needs only the blocks 0..j, so the chain can send it with block j.
+constexpr unsigned k_sum_lsb(unsigned k) { return k < 2U ? 32U + 16U * k : 64U + 16U * k; }
 template <int N, bool CHAIN, bool SRC_STREAM = false>
 void quantize_x_k_impl(const ap_uint<512> * x, unsigned superblocks, xq_word (*local_xq)[XWORDS],
                        xs_word (*local_xs)[XWORDS], hls::stream<xmsg> & link, hls::stream<ap_uint<512>> * xin = nullptr) {
@@ -226,21 +229,25 @@ void quantize_x_k_impl(const ap_uint<512> * x, unsigned superblocks, xq_word (*l
             block_sum[w / 2U] = (w & 1U) ? block_sum[w / 2U] + part : part;
             // Shift register: after eight words the super-block half's first value sits at the lowest position.
             pending_q = (pending_q >> 128) | (xq_word(packed) << 896);
-            if ((w & 7U) == 7U) {
+            if (CHAIN && (w & 1U)) {
+                const unsigned b = w / 2U, j = b & 3U;
+                const ap_uint<16> own = ap_uint<16>(block_sum[b]);
+                const ap_uint<16> before = ap_uint<16>(b == 0 ? 0 : block_sum[b - 1U]);
+                const ap_uint<32> sums = (own, before);
+                link.write(xmsg{ap_uint<256>(pending_q >> 768),
+                                j == 0 ? ap_uint<32>(float_to_bits(d)) : (j == 2U ? ap_uint<32>(0) : sums)});
+            }
+            if (!CHAIN && (w & 7U) == 7U) {
                 const unsigned half = w / 8U;
                 xs_word xs = xs_word(float_to_bits(d));
                 for (unsigned k = 0; k < 4; ++k) {
 #pragma HLS UNROLL
-                    xs.range(47 + 16 * k, 32 + 16 * k) = ap_uint<16>(block_sum[4U * half + k]);
+                    xs.range(k_sum_lsb(k) + 15, k_sum_lsb(k)) = ap_uint<16>(block_sum[4U * half + k]);
                 }
-                if (CHAIN) {
-                    link.write(xmsg{pending_q, xs});
-                } else {
-                    for (int e = 0; e < N; ++e) {
+                for (int e = 0; e < N; ++e) {
 #pragma HLS UNROLL
-                        local_xq[e][sb * 2U + half] = pending_q;
-                        local_xs[e][sb * 2U + half] = xs;
-                    }
+                    local_xq[e][sb * 2U + half] = pending_q;
+                    local_xs[e][sb * 2U + half] = xs;
                 }
             }
         }
@@ -289,7 +296,7 @@ void x_source_onchip(const ap_uint<512> * nx, const ap_uint<512> * nw, const ap_
 }
 
 // Broadcast chain: the 16 engines of gemvqc16 each keep a copy of the quantized x. Writing all copies from the
-// quantizer is a 1152-bit net with fan-out 16 that crosses the SLR boundary, and its routing delay (~9 ns)
+// quantizer is a wide net with fan-out 16 that crosses the SLR boundary, and its routing delay (~9 ns)
 // limited the kernel clock. Here the words travel from engine to engine instead: stage e writes its own copy
 // and forwards the word through a registered stream, so every net is local and fans out to two sinks.
 // Each stage also hands every word to its engine through a shallow FIFO (local); the engine copies x into its own
@@ -336,7 +343,8 @@ unsigned blocks_per_word(unsigned format) {
 // Header words per group: Q4_1 (d word, m word) and Q6_K (meta word, high-bit word) have two, the others one.
 unsigned header_words(unsigned format) {
 #pragma HLS INLINE
-    return (format == GEMVQ_Q4_1 || format == GEMVQ_Q6_K) ? 2U : 1U;
+    // Constant without these formats, so the engine keeps no select in front of its 512-bit scale register.
+    return ((GEMVQ_HAS_Q4_1 && format == GEMVQ_Q4_1) || (GEMVQ_HAS_Q6_K && format == GEMVQ_Q6_K)) ? 2U : 1U;
 }
 
 unsigned words_per_row(unsigned blocks_per_row, unsigned format) {
@@ -414,16 +422,38 @@ acc_t shifted_fixed(ap_int<PW> p, int exp2) {
     return acc_t(v >> (-(ACC_FRAC_BITS + LO)));
 }
 
-// Lane of Q4_0 / Q8_0: dot * weight_scale * activation_scale.
+// Lane of Q4_0 / Q8_0: dot * weight_scale * activation_scale, floor() to the accumulator LSB.
 // x_half (Q4_1 with Q8_1 activations): the activation scale is the FP16 in bits 15:0 of the lane.
+// The value is dot * mw * mx * 2^(ew + ex) with ew + ex >= -58 (two FP16 scales), so it is shifted left by
+// t = ew + ex + 58 (at most 69) and then right by 18 to the LSB 2^-40. The shift is split: t mod 4 on the 11-bit mx in
+// front of the multipliers, then t mod 16 in steps of 4, then steps of 16 as constant selections. A zero scale may
+// give any t, its product is 0.
 acc_t scale_lane_fixed(int dot, ap_uint<16> weight_scale_bits, ap_uint<32> x_scale_bits, bool active, bool x_half) {
 #pragma HLS INLINE
+    static_assert(ACC_FRAC_BITS == 40, "the shifts below are written out for this LSB");
     const scale_parts w = half_scale_parts(weight_scale_bits);
     const scale_parts x = x_half ? half_scale_parts(x_scale_bits.range(15, 0)) : halfvalue_scale_parts(x_scale_bits);
-    const ap_uint<22> mp = ap_uint<11>(w.m) * ap_uint<11>(x.m);
+    const ap_uint<7> t = ap_uint<7>(ap_int<9>(w.e) + ap_int<9>(x.e) + 58);
+    const ap_uint<14> mx = ap_uint<14>(ap_uint<11>(x.m)) << ap_uint<2>(t);
+    const ap_uint<25> mp = ap_uint<11>(w.m) * mx;
     const ap_int<22> d = active ? ap_int<22>(w.neg ? -dot : dot) : ap_int<22>(0);
-    const ap_int<45> p = stage_reg(ap_int<45>(d * ap_int<23>(mp)));
-    return stage_reg(shifted_fixed<45, -58, 70>(p, w.e + x.e));
+    const ap_int<48> p = stage_reg(ap_int<48>(d * ap_int<26>(mp)));
+    ap_int<60> q;
+    switch (ap_uint<2>(t >> 2)) {
+    case 0: q = p; break;
+    case 1: q = ap_int<60>(p) << 4; break;
+    case 2: q = ap_int<60>(p) << 8; break;
+    default: q = ap_int<60>(p) << 12; break;
+    }
+    acc_t v;
+    switch (ap_uint<3>(t >> 4)) {
+    case 0: v = acc_t(q >> 18); break;
+    case 1: v = acc_t(q >> 2); break;
+    case 2: v = acc_t(q) << 14; break;
+    case 3: v = acc_t(q) << 30; break;
+    default: v = acc_t(q) << 46; break;
+    }
+    return stage_reg(v);
 }
 
 // K-quant word: s_sum * d - m_sum * dmin with d = d_half * dx, dmin = dmin_half * dx (dx the FP32 scale of the Q8_K block).
@@ -456,29 +486,36 @@ acc_t scale_k_fixed(int s_sum, int m_sum, ap_uint<16> d_bits, ap_uint<16> dmin_b
 // then counts the block's columns. The row sums of a block go to racc (indexed by the row of the call) and the next
 // block adds to them (not first); only the last block writes row_results. The fixed-point sum does not depend on the
 // order, so the results are the bits of the whole row in one call.
+// shared_scales (Q4_0, Q4_1, Q8_0 with blocks_per_row 8, see gemvqw_layout::repack): the header words hold the scales
+// of four rows, so they come every 32 blocks and not with every row.
 constexpr unsigned MAX_BLOCKED_ROWS = 512;  // rows per engine of a column-blocked GEMV
 void compute_words(hls::stream<ap_uint<512>> & words, const xq_word * local_xq, const xs_word * local_xs,
                    unsigned format, unsigned word_count, unsigned blocks_per_row,
-                   hls::stream<float> & row_results, acc_t * racc = nullptr, bool first = true, bool last = true) {
+                   hls::stream<float> & row_results, bool shared_scales = false, acc_t * racc = nullptr,
+                   bool first = true, bool last = true) {
     const bool q8 = format == GEMVQ_Q8_0, q4 = format == GEMVQ_Q4_0, q41 = GEMVQ_HAS_Q4_1 && format == GEMVQ_Q4_1;
     const bool k5 = GEMVQ_HAS_K && format == GEMVQ_Q5_K, k6 = GEMVQ_HAS_Q6_K && format == GEMVQ_Q6_K, kq = k5 || k6;
-    const unsigned bpw = blocks_per_word(format);
-    const unsigned headers = header_words(format);
+    // Counters as wide as a valid command needs: at most MAX_COLS / 32 = 512 blocks per row.
+    const ap_uint<3> bpw = blocks_per_word(format);
+    const ap_uint<2> headers = header_words(format);
+    const ap_uint<10> row_blocks = blocks_per_row;
+    const ap_uint<24> count = word_count;
     ap_uint<512> scales = 0;   // first header word: scale word, Q4_1 d word or K-quant meta word
     ap_uint<512> scales2 = 0;  // second header word: Q4_1 m word or Q6_K high-bit word
     // Packed Q6_K: one meta word per group of up to three super-blocks (meta j in bits 160j..160j+159); k6_slot is
     // the super-block's place in its group. A group starts with the meta word and the high-bit word, the other
     // super-blocks with the high-bit word only. The meta word stays in scales (Q6_K reads only its bits 159:0) and
     // moves down by one meta at the high-bit word of the next super-block: a wire shift instead of a slot select.
-    unsigned k6_slot = 0;
-    unsigned header_left = headers;
+    ap_uint<2> k6_slot = 0;
+    ap_uint<2> header_left = headers;
     bool k_second = false;     // K-quants: the next quant word is the super-block's second one
     int k_s = 0, k_m = 0;      // K-quant integer sums of the first quant word
-    unsigned block_in_row = 0;
-    unsigned group_left = 0;
-    unsigned row = 0;  // row of this call (racc index)
+    ap_uint<10> block_in_row = 0;
+    ap_uint<6> group_left = 0;
+    ap_uint<5> scale_slot = 0;  // place of the word's first block in the scale word
+    ap_uint<9> row = 0;  // row of this call (racc index, used only with at most MAX_BLOCKED_ROWS rows)
     acc_t accumulator = 0;
-    COMPUTE_WORDS: for (unsigned n = 0; n < word_count; ++n) {
+    COMPUTE_WORDS: for (ap_uint<24> n = 0; n < count; ++n) {
 #pragma HLS PIPELINE II=1
 #pragma HLS DEPENDENCE variable=racc inter false
         const ap_uint<512> word = words.read();
@@ -489,14 +526,15 @@ void compute_words(hls::stream<ap_uint<512>> & words, const xq_word * local_xq, 
             const bool next_meta = k6 && !first_word && k6_slot != 0;
             scales = first_word ? word : (next_meta ? ap_uint<512>(scales >> 160) : scales);
             scales2 = first_word ? scales2 : word;
-            const unsigned left = blocks_per_row - block_in_row;
-            group_left = kq ? 8U : (left < 32U ? left : 32U);
+            const ap_uint<10> left = row_blocks - block_in_row;
+            group_left = kq ? ap_uint<6>(8) : (!shared_scales && left < 32U ? ap_uint<6>(left) : ap_uint<6>(32));
+            scale_slot = 0;
             --header_left;
         } else {
             const xq_word xq = local_xq[block_in_row / 4U];
             const xs_word xs = local_xs[block_in_row / 4U];
-            const unsigned x_base = block_in_row & 3U;   // 0 or 2 for Q8_0, 0 otherwise
-            const unsigned s_base = block_in_row & 31U;
+            const unsigned x_base = unsigned(block_in_row) & 3U;   // 0 or 2 for Q8_0, 0 otherwise
+            const unsigned s_base = scale_slot;
 #if GEMVQ_INT_SCALE
             acc_t lane_term[4];
             float lane_min[4];  // Q4_1: m * s of the lane's block (FP16 x FP16, exact in FP32)
@@ -538,9 +576,9 @@ void compute_words(hls::stream<ap_uint<512>> & words, const xq_word * local_xq, 
                     const ap_uint<4> nibble = i < 16 ? q4_byte.range(3, 0) : q4_byte.range(7, 4);
                     const bool h1 = high6[2 * i + 1], h0 = k6 ? bool(high6[2 * i]) : (k5 && high5[i]);
                     ap_uint<8> pattern;
-                    if (q8) {
-                        pattern = k < 2 ? ap_uint<8>(word.range((k * 32 + i) * 8 + 7, (k * 32 + i) * 8)) : ap_uint<8>(0);
-                    } else if (q4) {
+                    if (q8 && k < 2) {  // lanes 2 and 3 are not active then (see scale_lane_fixed), any weight will do
+                        pattern = word.range((k * 32 + i) * 8 + 7, (k * 32 + i) * 8);
+                    } else if (q4 || !(GEMVQ_HAS_K || GEMVQ_HAS_Q4_1)) {
                         pattern = (ap_uint<5>(nibble[3] ? 0 : 31), ap_uint<3>(nibble.range(2, 0)));
                     } else {
                         pattern = (ap_uint<3>(k6 && !h1 ? 7 : 0), ap_uint<1>(h0), nibble);
@@ -564,10 +602,20 @@ void compute_words(hls::stream<ap_uint<512>> & words, const xq_word * local_xq, 
                 }
                 const int half0 = level[0], half1 = level[1];  // weights 0..15 and 16..31 of the lane
                 const int dot = half0 + half1;
+                // Scale of the lane's block, s_base + k: s_base is even (a multiple of 4 in the 4-block formats, the only
+                // ones that use lanes 2 and 3), so lanes 0/1 select one of 16 scales and lanes 2/3 one of 8.
+                ap_uint<16> choice[16];
+#pragma HLS ARRAY_PARTITION variable=choice complete
+                for (unsigned m = 0; m < 16; ++m) {
+#pragma HLS UNROLL
+                    const unsigned slot = (k < 2 ? m * 2U : (m & 7U) * 4U) + k;
+                    choice[m] = scales.range(slot * 16 + 15, slot * 16);
+                }
+                const ap_uint<16> w_scale = k < 2 ? choice[ap_uint<4>(s_base >> 1)] : choice[ap_uint<3>(s_base >> 2)];
                 const unsigned si = (s_base + k) & 31U;
                 const bool active = k < bpw;
 #if GEMVQ_INT_SCALE
-                lane_term[k] = scale_lane_fixed(dot, scales.range(si * 16 + 15, si * 16), xs.range(xb * 32 + 31, xb * 32),
+                lane_term[k] = scale_lane_fixed(dot, w_scale, xs.range(xb * 32 + 31, xb * 32),
                                                 active, q41);
                 lane_min[k] = q41 && active ? half_bits_to_float(scales2.range(si * 16 + 15, si * 16)) *
                                                   half_bits_to_float(xs.range(xb * 32 + 31, xb * 32 + 16))
@@ -603,7 +651,7 @@ void compute_words(hls::stream<ap_uint<512>> & words, const xq_word * local_xq, 
 #pragma HLS BIND_OP variable=scaled_a op=mul impl=dsp
                 const int scaled_b = int(sc_b * ap_int<20>(half1));
 #pragma HLS BIND_OP variable=scaled_b op=mul impl=dsp
-                const int min_product = int(mn5 * ap_int<16>(xs.range(47 + 16 * k, 32 + 16 * k)));
+                const int min_product = int(mn5 * ap_int<16>(xs.range(k_sum_lsb(k) + 15, k_sum_lsb(k))));
 #pragma HLS BIND_OP variable=min_product op=mul impl=dsp
                 lane_s[k] = scaled_a + scaled_b;
                 lane_m[k] = k5 ? min_product : 0;
@@ -645,13 +693,14 @@ void compute_words(hls::stream<ap_uint<512>> & words, const xq_word * local_xq, 
             accumulator = next;
             block_in_row += bpw;
             group_left -= bpw;
+            scale_slot += bpw;
             if (group_left == 0) {
                 // Packed Q6_K: the next super-block of the group needs only its high-bit word.
-                const bool group_end = k6_slot == 2U || block_in_row == blocks_per_row;
-                k6_slot = group_end ? 0U : k6_slot + 1U;
-                header_left = k6 && !group_end ? 1U : headers;
+                const bool group_end = k6_slot == 2U || block_in_row == row_blocks;
+                k6_slot = group_end ? ap_uint<2>(0) : ap_uint<2>(k6_slot + 1U);
+                header_left = k6 && !group_end ? ap_uint<2>(1) : headers;
             }
-            if (block_in_row == blocks_per_row) {
+            if (block_in_row == row_blocks) {
                 if (last) {
                     row_results.write(fixed_to_float(next));
                 } else {

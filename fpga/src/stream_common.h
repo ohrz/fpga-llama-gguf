@@ -92,12 +92,13 @@ static acc_t float_to_fixed(float value) {
 static float fixed_to_float(acc_t value) {
 #pragma HLS INLINE
     const bool negative = value < 0;
-    const ap_uint<80> magnitude = negative ? ap_uint<80>(-value) : ap_uint<80>(value);
-    if (magnitude == 0) {
-        return 0.0f;
-    }
+    const ap_uint<80> sign_mask = negative ? ap_uint<80>(-1) : ap_uint<80>(0);
+    const ap_uint<80> magnitude = (ap_uint<80>(value) ^ sign_mask) + ap_uint<1>(negative);
     const int lz = magnitude.countLeadingZeros();
     const ap_uint<80> normalized = magnitude << lz;
+    if (!normalized[79]) {  // only for magnitude 0
+        return 0.0f;
+    }
     ap_uint<25> mantissa = normalized.range(79, 56);
     const bool guard = normalized[55];
     const bool sticky = normalized.range(54, 0) != 0;

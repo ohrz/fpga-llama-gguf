@@ -1,20 +1,16 @@
 # Roadmap: faster decode and prompt
 
-**2026-12-19:** The next decode candidate combines 20 engines, no K-quants,
-two-phase DeltaNet and overlapping input loads. It targets 100 MHz. The new Q4 files
-use Q8_0 for the head and `ssm_out`, and Q4_0 for all `ffn_down` matrices instead of adding Q4_1 hardware.
+**2026-12-22:** The decode kernel without K-quants is on the card: 20 engines, two-phase DeltaNet, overlapping input
+loads, packed `ssm_out` weights, 100 MHz. It gives 38.0 tokens/s (4B) and 22.3 tokens/s (9B) with files without
+K-quants. With the two-stage output head, it gives 41.3 and 24.2 tokens/s. Refer to the
+[README](../README.md#results) and to [DESIGN.md](DESIGN.md#4-time-for-each-token).
 
-**2026-12-20:** The checks on the card before the link are complete (reference bitstream):
+**The HBM power is the new limit.** The card supplies a maximum of 10 W to the HBM, and the token generation uses up to
+8.8 W. Two times the bandwidth (C2, C6) is not possible in the planned form. The next gains must come from fewer bytes
+for each token and from less work next to the weight stream.
 
-- The backend with 252 MiB for each engine operates. The 9B file without K-quants fits with its output head.
-- The new files reach 30.6 tokens/s (4B) and 19.2 tokens/s (9B). This is 1.5 % less than the usual Q4_0 files.
-- The trace shows all GEMV passes, with the output head, at 97–98 % of the ideal value.
-
-The next step is the link of the decode candidate. We did not start it.
-
-The time model and sequence below use the 2026-11-21 baseline (PCIe link at 5 GT/s, 32.6 ms). At 8 GT/s, the
-token time is 32.2 ms and the host part 4.2 ms (measured on 2026-12-20, refer to
-[DESIGN.md](DESIGN.md#4-time-for-each-token)). The values of open items are estimates.
+Sections 2, 3.1 and 5 use the baseline of 2026-11-21 (bitstream with K-quants, 94.8 MHz, PCIe link at 5 GT/s, 32.6 ms).
+They show how we selected the changes. The values of open items are estimates.
 
 The data in this document have three sources:
 
@@ -35,6 +31,11 @@ The data in this document have three sources:
 | C4 | 20 engines, one HBM channel for each engine | 30 % fewer kernel cycles for each token |
 | – | Output head on the card with 250 MiB arenas | The 4B and 9B models fit. Without it, the CPU needs 8 ms for each token |
 | – | Direct start as default | 12–15 % more tokens/s than the XRT start |
+| C1 | HBM bandwidth of one port | 11.0 GB/s at 348 MHz, 12.8 GB/s at 409 MHz. 16 ports together stop the card (refer to section 3.3) |
+| K1, A7, C5 (part) | Kernel without the K-quant path, two-phase DeltaNet step, overlapping input loads, less area | 100 MHz. Together +17 % (4B) and +12 % (9B) tokens/s with files without K-quants |
+| – | Recorded launches in the backend | 1.2 ms less host time for each token: +4.8 % (4B), +2.8 % (9B) |
+| – | Packed `ssm_out` weights: four rows share one scale word | +1.4 % (4B), +1.2 % (9B) |
+| – | Two-stage output head (option, approximation) | +8.7 % (4B), +8.5 % (9B) |
 
 Two area changes (LUTRAM buffers, adders in LUTs) made the design unroutable. We removed them. On the U50, the LUTs
 limit the routing more than the DSPs.
@@ -42,7 +43,7 @@ limit the routing more than the DSPs.
 A2 and A3 alone gave no net gain on the card. A2 put the `z` projection into the qkv group. Before A2, the DeltaNet
 pass hid this projection. The clock decreased by 1 %. The table in the [README](../README.md#performance-history) shows the values of each step.
 
-## 2. Limits of the current design
+## 2. Limits of the design at the baseline of 2026-11-21
 
 ### 2.1 Time model
 
@@ -64,8 +65,8 @@ larger gain, the bandwidth must increase.
 1. **Bandwidth.** 20 engines × 64 bytes × 94.8 MHz = 121 GB/s. The HBM can supply 316 GB/s. 31 of the 32 HBM ports
    are in use.
 2. **Bandwidth for each port.** An engine port moves 6.07 GB/s. Published measurements report 12.9 to 13.2 GB/s for
-   one HBM channel ([Choi et al.](https://arxiv.org/abs/2010.06075)). We did not measure this value. If it is
-   correct, the engine ports use less than half of their channels.
+   one HBM channel ([Choi et al.](https://arxiv.org/abs/2010.06075)). Our measurement gave 12.8 GB/s at 409 MHz
+   (2026-12-22). But the HBM power limits the sum of all ports (refer to section 3.3).
 3. **Bandwidth and compute change together.** A 64-byte word holds 128 Q4_0 values. An engine calculates 128
    products for each cycle. For 20 engines, this is 243 GMAC/s.
 
@@ -104,8 +105,8 @@ The K-quant matrices are 27 % of the stream. A change that makes only Q4_0 two t
 
 | ID | Change | Estimated gain (4B Q4_0) | Cost |
 | --- | --- | --- | --- |
-| K1 | More timing margin in HLS (pipeline stages in the DeltaNet units and the command loop) | +5 % (clock 100 MHz) | one link. A test build without C5 did not route: 2 % more LUTs, congestion level 7 |
-| A7 | DeltaNet step in two phases (refer to the text below the table) | −2 ms for each token | +356 DSPs, +23,800 LUTs (HLS estimate). The kernel source has it as a build switch. Possible only after C5 |
+| K1 | **Completed (2026-12-22).** More timing margin in HLS (pipeline stages in the DeltaNet units and the command loop) | +5 % (clock 100 MHz) | one link. A test build without C5 did not route: 2 % more LUTs, congestion level 7 |
+| A7 | **Completed (2026-12-22).** DeltaNet step in two phases (refer to the text below the table) | −2 ms for each token | +356 DSPs, +23,800 LUTs (HLS estimate). The kernel source has it as a build switch. Possible only after C5 |
 | A5 | DeltaNet units with 16 lanes | −2 ms for each token | +560 DSPs and +24,900 LUTs (HLS estimate). A7 gives the same step time with fewer DSPs |
 | A6 | Activations in the chip (URAM) for norms and element-wise passes | −1 to −2 ms for each token | URAM is 70 % free |
 | A4 | `ssm_alpha`, `ssm_beta` and K/V projections in the qkv group | less than 0.5 ms | small |
@@ -128,7 +129,8 @@ The default kernel does not change: its HLS estimate is the same as before.
 **Step inputs (2026-12-19).** The kernel now does the calculations on the inputs of a DeltaNet step while it loads the
 next input. In the RTL co-simulation (16 value heads), the time before the pass decreased from 1331 to 806 cycles. For
 the model size (32 value heads), we estimate 730 fewer cycles for each step. This is 0.18 ms for each token at
-100 MHz. The HLS estimate is 1,577 fewer LUTs and 22 more DSPs. We did not measure this on the card.
+100 MHz. The HLS estimate is 1,577 fewer LUTs and 22 more DSPs. The bitstreams of 2026-12-22 include this change. We did
+not measure its gain alone.
 
 Results:
 
@@ -154,7 +156,7 @@ adds 1,817 cycles after the last command. The GEMV passes of a 4B layer are much
 test list.
 
 The first estimate of the cost (130 to 190 DSPs) was too low. The output path needs three multipliers for each
-lane, not two. We did not build a bitstream with this switch. The design has no free area for it before C5.
+lane, not two. The bitstreams of 2026-12-22 use this switch. The removal of the K-quant path made the area free.
 
 ### 3.2 Less work outside the card
 
@@ -175,13 +177,25 @@ The host needs 3–6 ms for each token (refer to [DESIGN.md](DESIGN.md#4-time-fo
 
 ### 3.3 Higher bandwidth limit
 
-- **C1 Measurement of the HBM bandwidth.** One link measures the throughput of one port on one channel at
-  256 bits. Changes
-  C2 and C6 need 12.1 GB/s. **This is the most important open measurement.**
-- **C2 Two rows for each engine.** A two-row engine reads 128 bytes for each clock. It needs an HBM clock of
-  380 MHz or more.
+- **C1 Measurement of the HBM bandwidth (completed, 2026-12-22).** A test kernel read 16 ports with 128 bytes for each
+  clock at 100 MHz:
+
+  | HBM clock | One port (1, 4 or 8 ports active) | 3.3 V supply with 8 ports | 16 ports |
+  | --- | --- | --- | --- |
+  | 300 MHz | 9.60 GB/s | 5.8 W | not measured |
+  | 348 MHz | 11.04 GB/s | 6.3 W | the card stopped its clocks |
+  | 409 MHz | 12.80 GB/s (limit of the port) | 7.0 W | not measured |
+
+  The port is fast enough for C2. The sum of the ports is not possible: the card supplies a maximum of 10 W to the HBM
+  ([DS965](https://docs.amd.com/r/en-US/ds965-u50/Product-Details)). We estimate that 10 W are
+  sufficient for 165 GB/s.
+
+  **CAUTION:** Do not run a full-rate test on all ports. The card then stops, and the driver resets it.
+- **C2 Two rows for each engine.** A two-row engine reads 128 bytes for each clock. 16 such engines read 205 GB/s. This is
+  more than the HBM power permits. We stopped this change in its planned form.
 - **C6 Engine kernel with its own clock.** The engines become a separate kernel with a higher clock. The DeltaNet
   units and the command loop keep their clock. Each clock step gives a gain: 125 MHz gives +32 % bandwidth.
+  The HBM power also limits this change to about 165 GB/s (estimate).
 - **C7 Two products for each DSP.** The two rows of a two-row engine use the same input value. Publications
   report that one DSP can then calculate the two products. We did not test this in HLS.
 - **C5 More area.** These changes make area free:
@@ -278,7 +292,7 @@ in the DeltaNet pass.
 
 We tested the old formula in the DeltaNet command with the new graph. The emulator check failed in layer 1. The
 smallest sum of squares of a head was 0.006, and the relative difference was 8e-5. Because of this, the backend
-uses the exact form with the current bitstream.
+uses the exact form with the bitstream of 2026-11-07.
 
 Each DeltaNet layer has two more `RMSNORM` commands (2048 values each). The estimated cost is 0.3 ms for each
 token. This estimate uses the measured mean time of the norm commands (about 6 µs).
@@ -296,7 +310,7 @@ with the new bitstream. The results:
 - Emulator with `b9972`: 742 checked operations agree, as before.
 - HLS estimate: +125 LUT and +400 FF, no more DSPs, the same clock estimate.
 
-We did not build a bitstream with this kernel source. The measured bitstream does not have the new flag.
+The bitstreams of 2026-12-22 have the new flag. We did not measure them with `b12602` on the card.
 
 In `b12602`, the graph selects the output token before the last residual addition. In `b9972`, it selects the
 output token after the last norm. Because of this, with `b12602`, the card also calculates the end of the last
@@ -328,9 +342,12 @@ offset slower decode in the prototype for 512 prompt and 128 generated tokens.
 
 ## 5. Sequence
 
+This table is the plan of 2026-11-21. Steps 1 to 3 and A7 are completed. Steps 5, 7 and the limit need 205 to 252 GB/s.
+The HBM power does not permit this (section 3.3). Do not use their values as a forecast.
+
 | Step | Content | Token time 4B Q4_0 | Tokens/s 4B Q4_0 |
 | --- | --- | --- | --- |
-| current | 20 engines, 94.8 MHz (measured) | 32.6 ms | 30.7 |
+| baseline | 20 engines, 94.8 MHz (measured) | 32.6 ms | 30.7 |
 | 1 | U4: measure llama.cpp `b12602` on the card (U2 is complete) | 33.0 ms (measured, +0.43 ms) | 30.3 |
 | 2 | C1: measure the port bandwidth | as current | as current |
 | 3 | Area reduction: kernel without the K-quant path (3224 DSPs, 659,000 LUTs, HLS estimate) | as current | as current |
@@ -366,7 +383,8 @@ Reasons for this sequence:
 
 ## 6. Risks and stop criteria
 
-- If C1 shows less than 12.1 GB/s for each port, stop C2. Use C6 to the measured port limit only.
+- C1 shows a sufficient port bandwidth, but the HBM power is not sufficient for all ports. Before a kernel that reads more
+  than 128 GB/s, measure the 3.3 V supply in small steps.
 - If the tool cannot give a different clock to each kernel on this platform, stop C6. Use C2.
 - If C5 does not free 900 DSPs, do A7 or C2, not the two. Do B1 only as a separate kernel.
 - If the integer core (C5) cannot show the scale products exactly, do not use an approximation. The design

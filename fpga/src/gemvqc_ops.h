@@ -33,6 +33,17 @@ constexpr unsigned NORM_DEFER = 4U;      // one row kept on chip for the next GE
 constexpr unsigned NX_WORDS = 1024;      // longest deferred row: 16384 floats
 // UNARY kinds
 constexpr unsigned UNARY_SILU = 1U, UNARY_SIGMOID = 2U, UNARY_SOFTPLUS = 3U, UNARY_COPY = 4U;
+// Floats 4q..4q+3 of a word.
+ap_uint<128> quarter(const vword & w, unsigned q) {
+#pragma HLS INLINE
+    switch (q) {
+    case 0: return w.range(127, 0);
+    case 1: return w.range(255, 128);
+    case 2: return w.range(383, 256);
+    default: return w.range(511, 384);
+    }
+}
+
 // CONV flags
 constexpr unsigned CONV_SILU = 1U;
 
@@ -221,14 +232,15 @@ void rownorm(vword * act, unsigned n, unsigned rows, unsigned x_off, unsigned w_
 #pragma HLS PIPELINE II=1
 #pragma HLS DEPENDENCE variable=buf_a inter false
         const unsigned i = j >> 2, q = j & 3U;
-        const vword x = buf_a[i], g = buf_b[pos];
+        const vword x = quarter(buf_a[i], q), g = quarter(buf_b[pos], q);
+        ap_uint<128> part = 0;
         const float s = scale[row];
         for (unsigned l = 0; l < 4; ++l) {
 #pragma HLS UNROLL
-            const unsigned lane = q * 4U + l;
-            y.range(lane * 32 + 31, lane * 32) =
-                lane_bits(norm_apply_f(word_lane_float(x, lane), word_lane_float(g, lane), s, weighted));
+            part.range(l * 32 + 31, l * 32) =
+                lane_bits(norm_apply_f(word_lane_float(x, l), word_lane_float(g, l), s, weighted));
         }
+        y = (y >> 128) | (vword(part) << 384);
         if (q == 3U) {
             buf_a[i] = y;
             if (pos == wpr - 1U) { pos = 0; ++row; } else { ++pos; }
@@ -327,13 +339,13 @@ void add_mul(vword * act, unsigned n, unsigned a_off, unsigned b_off, unsigned y
 #pragma HLS PIPELINE II=1
 #pragma HLS DEPENDENCE variable=buf_a inter false
         const unsigned i = j >> 2, q = j & 3U;
-        const vword a = buf_a[i], b = buf_b[i];
+        const vword a = quarter(buf_a[i], q), b = quarter(buf_b[i], q);
+        ap_uint<128> part = 0;
         for (unsigned l = 0; l < 4; ++l) {
 #pragma HLS UNROLL
-            const unsigned lane = q * 4U + l;
-            y.range(lane * 32 + 31, lane * 32) =
-                lane_bits(add_mul_f(word_lane_float(a, lane), word_lane_float(b, lane), mul));
+            part.range(l * 32 + 31, l * 32) = lane_bits(add_mul_f(word_lane_float(a, l), word_lane_float(b, l), mul));
         }
+        y = (y >> 128) | (vword(part) << 384);
         if (q == 3U) buf_a[i] = y;
     }
     store_words(buf_a, words, act + y_off / 16U);
@@ -352,13 +364,14 @@ void silu_mul(vword * act, unsigned n, unsigned g_off, unsigned u_off, unsigned 
 #pragma HLS PIPELINE II=1
 #pragma HLS DEPENDENCE variable=buf_a inter false
         const unsigned i = j >> 2, q = j & 3U;
-        const vword g = buf_a[i], u = buf_b[i];
+        const vword g = quarter(buf_a[i], q), u = quarter(buf_b[i], q);
+        ap_uint<128> part = 0;
         for (unsigned l = 0; l < 4; ++l) {
 #pragma HLS UNROLL
-            const unsigned lane = q * 4U + l;
-            const float gv = word_lane_float(g, lane);
-            y.range(lane * 32 + 31, lane * 32) = lane_bits(silu_sigmoid_mul_f(gv, word_lane_float(u, lane), sigmoid));
+            part.range(l * 32 + 31, l * 32) =
+                lane_bits(silu_sigmoid_mul_f(word_lane_float(g, l), word_lane_float(u, l), sigmoid));
         }
+        y = (y >> 128) | (vword(part) << 384);
         if (q == 3U) buf_a[i] = y;
     }
     store_words(buf_a, words, act + y_off / 16U);
@@ -382,7 +395,7 @@ void unary(vword * act, unsigned n, unsigned x_off, unsigned kind, unsigned y_of
 #pragma HLS DEPENDENCE variable=buf_a inter false
         const unsigned i = j >> 4, lane = j & 15U;
         const float x = word_lane_float(buf_a[i], lane);
-        set_lane(y, lane, unary_f(kind, x));
+        y = (y >> 32) | (vword(lane_bits(unary_f(kind, x))) << 480);
         if (lane == 15U) buf_a[i] = y;
     }
     store_words(buf_a, words, act + y_off / 16U);

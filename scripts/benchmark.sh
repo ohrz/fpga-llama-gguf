@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# Reproduces the table in the README: llama-bench token generation (128 tokens, 5 runs), CPU only versus the U50.
+# llama-bench token generation (128 tokens, 5 runs) for the downloaded models of the README, CPU only versus the U50.
 # Models that are not found are skipped.
 #
 # Environment variables (all optional):

@@ -137,13 +137,27 @@ inline void append_row(const uint8_t * row, unsigned cols, unsigned format, std:
 // Splits a row-major GGUF matrix over `engines` arenas: row r goes to engine r % engines.
 // block_cols (column-blocked layout of gemvqc16's GDN_WITH_OUT GEMV, 256): the matrix as consecutive column blocks,
 // each the layout above of its block_cols columns; in an arena all rows of block 0, then all rows of block 1, ...
+// shared_scales (kernel feature word 2 bit 3; Q4_0, Q4_1 and Q8_0): within a column block an engine's rows follow each
+// other as one long row, so the scale words are full: with 256 columns one per four rows instead of one per row.
 inline std::vector<std::vector<uint8_t>> repack(const uint8_t * matrix, unsigned rows, unsigned cols, unsigned format,
-                                                unsigned engines, bool q6k_packed = true, unsigned block_cols = 0) {
+                                                unsigned engines, bool q6k_packed = true, unsigned block_cols = 0,
+                                                bool shared_scales = false) {
     std::vector<std::vector<uint8_t>> arenas(engines);
     const size_t bytes = row_bytes(cols, format);
     const unsigned bc = block_cols != 0 ? block_cols : cols;
     const size_t block_bytes = row_bytes(bc, format);
     for (unsigned b = 0; b < cols / bc; ++b) {
+        if (block_cols != 0 && shared_scales && format < 13U) {
+            for (unsigned e = 0; e < engines; ++e) {
+                std::vector<uint8_t> joined;
+                for (unsigned r = e; r < rows; r += engines) {
+                    const uint8_t * part = matrix + r * bytes + b * block_bytes;
+                    joined.insert(joined.end(), part, part + block_bytes);
+                }
+                append_row(joined.data(), unsigned(joined.size() / block_bytes) * bc, format, arenas[e]);
+            }
+            continue;
+        }
         for (unsigned r = 0; r < rows; ++r) {
             append_row(matrix + r * bytes + b * block_bytes, bc, format, arenas[r % engines], q6k_packed);
         }
@@ -151,9 +165,12 @@ inline std::vector<std::vector<uint8_t>> repack(const uint8_t * matrix, unsigned
     return arenas;
 }
 
-// Words of a row in the column-blocked layout.
-inline unsigned words_per_row_blocked(unsigned cols, unsigned format, unsigned block_cols, bool q6k_packed = true) {
-    return (cols / block_cols) * words_per_row(block_cols, format, q6k_packed);
+// Words of an engine's `rows` rows in the column-blocked layout.
+inline size_t words_blocked(unsigned rows, unsigned cols, unsigned format, unsigned block_cols, bool q6k_packed,
+                            bool shared_scales) {
+    const size_t block = shared_scales && format < 13U ? words_per_row(rows * block_cols, format)
+                                                       : size_t(rows) * words_per_row(block_cols, format, q6k_packed);
+    return (cols / block_cols) * block;
 }
 
 } // namespace gemvqw_layout

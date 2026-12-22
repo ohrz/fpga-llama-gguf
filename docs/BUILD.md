@@ -58,16 +58,18 @@ The binaries are in `build/llama.cpp/build/bin`.
 | Patch | Function |
 | --- | --- |
 | `0001-ggml-add-xrt-backend` | CMake option `GGML_XRT` and backend registration |
-| `0002-ggml-sched-mark-split-outputs` | The scheduler marks the tensors that a later split reads. The backend copies back only these tensors |
+| `0002-ggml-sched-mark-split-outputs` | The scheduler marks the tensors that a later split reads. It also marks the tensors that only the next split of the same backend reads. These tensors stay on the card. The backend copies back only the others |
 | `0003-llama-fused-op-host-fallback` | Keeps the fused Gated DeltaNet operation of llama.cpp when it runs on the CPU next to the card |
 | `0004-llama-recurrent-state-on-xrt` | Puts the recurrent states (DeltaNet) on the card |
-| `0006-qwen35-graph-order` | Puts all input projections of a layer directly after the norm. They then make one split |
+| `0006-qwen35-graph-order` | Puts all input projections of a layer directly after the norm. They then make one split. A single output token gets no row selection before the output head: one split less for each token |
 
 ## 3. FPGA bitstream
 
 ```bash
-scripts/build_xclbin.sh
+DEFINES="-DGEMVQ_HAS_K=0 -DGEMVQC_GDN_TWO_PHASE=1" scripts/build_xclbin.sh
 ```
+
+These build switches are those of the reference build: no K-quant path, DeltaNet step in two phases.
 
 The script runs two steps for the platform of the U50. The result is `build/xclbin/gemvqc16.xclbin`.
 
@@ -81,52 +83,44 @@ The script runs two steps for the platform of the U50. The result is `build/xclb
 | `OUT` | `build/xclbin` | output directory |
 | `FREQ` | `100` | requested kernel clock in MHz |
 | `SYNTH_JOBS` | `4` | Vivado synthesis jobs |
+| `DEFINES` | not set | build switches of the kernel. Without them, the kernel has the K-quant path and the one-phase DeltaNet step |
 
 **CAUTION:** Give the build a memory limit on a shared machine. The implementation needs more than 28 GB of RAM. A
 build without a limit can stop other processes.
 
 ```bash
-systemd-run --user --scope -p MemoryMax=48G -p MemorySwapMax=0 scripts/build_xclbin.sh
+systemd-run --user --scope -p MemoryMax=48G -p MemorySwapMax=0 \
+    env DEFINES="-DGEMVQ_HAS_K=0 -DGEMVQC_GDN_TWO_PHASE=1" scripts/build_xclbin.sh
 ```
 
-Data of the reference build:
+Data of the reference build (2026-12-22):
 
 | Item | Value |
 | --- | --- |
-| Duration | 3–4 hours on a desktop CPU with 16 cores (synthesis with 4 jobs, implementation with 1 job) |
+| Duration | 3–4 hours on a desktop CPU with 16 cores (synthesis with 4 jobs, implementation with 1 job). With much other load: 5 hours 21 minutes |
 | Memory | 48 GB RAM recommended |
-| Resources after routing (dynamic region) | 461 k LUT (64 %), 4,611 DSP (94 % of 4,920), 849 BRAM (73 %), 185 URAM (29 %) |
-| Kernel clock | 94.8 MHz (requested 100 MHz, worst slack −0.542 ns in the DeltaNet stages and the command loop) |
-| HBM clock (`hbm_aclk`) | 347.9 MHz (platform value 450 MHz, paths in the HBM interconnect of the platform) |
+| Resources after routing (dynamic region) | 368 k LUT (51 %), 3,985 DSP (81 % of 4,920), 853 BRAM (73 %), 185 URAM (29 %) |
+| Kernel clock | 100 MHz (worst slack +0.131 ns) |
+| HBM clock (`hbm_aclk`) | 425 MHz (platform value 450 MHz, worst slack −0.126 ns in the HBM interconnect of the platform) |
 
 - The DSP usage is more than the 80 % fit threshold of the platform. Because of this, `v++` shows the warning
   `ACCELERATOR-FIT-01`. The design routes.
 - If a clock does not meet the timing, `v++` decreases it. The file `gemvqc16.xclbin.info` shows the final clocks
   (section *Scalable Clocks*: `DATA_CLK` is the kernel clock, `hbm_aclk` the HBM clock). The script also shows them.
-  A new run can give different clocks. The README values come from the bitstream with 94.8 MHz and 347.9 MHz.
-- The kernel source includes changes that this bitstream does not have:
-  - calculations on DeltaNet inputs overlap with the memory reads
-  - the new L2 norm in the DeltaNet command (refer to [ROADMAP.md](ROADMAP.md#35-newer-llamacpp))
-  - more registers in the command loop. One of the worst timing paths of this bitstream was there.
-
-  We tested these changes in the C simulation and in the emulator. We did not build a bitstream with them.
+  A new run can give different clocks. The README values come from the bitstream with 100 MHz and 425 MHz.
+- The kernel source is the source of this bitstream. A build without `DEFINES` has the K-quant path. We tested this
+  variant in the C simulation. We did not build a bitstream with it from the current source.
 - The DeltaNet units use 8 floating-point lanes (`GEMVQC_GDN_LANES` in `fpga/src/gemvqc_gdn.h`). 16 lanes give
-  bit-identical results and save 2 ms for each token of the 4B model. They need 560 more DSPs (HLS estimate). We did
+  bit-identical results. With the one-phase step, they save 2 ms for each token of the 4B model (estimate). They need 560 more DSPs (HLS estimate). We did
   not build this variant.
 - The two-phase DeltaNet step is a build switch (`GEMVQC_GDN_TWO_PHASE` in `fpga/src/gemvqc16.h`, default 0). It
-  saves the same time with 356 more DSPs and 23,800 more LUTs (HLS estimate). The state has the same bits. The
-  output can be different in the last bits.
-
-  We tested this variant in the C simulation, in the RTL co-simulation and in the emulator. We did not build a
-  bitstream with it. Refer to [ROADMAP.md](ROADMAP.md), item A7.
+  decreases the time of a DeltaNet step. The state has the same bits. The output can be different in the last bits.
+  Refer to [ROADMAP.md](ROADMAP.md), item A7.
 - The K-quant path is a build switch (`GEMVQ_HAS_K` in `fpga/src/gemvqw.h`, default 1). With 0, the kernel runs
-  only Q4_0 and Q8_0. It does not run Q5_K, Q6_K or the Q8_K activations. This saves about 800 DSPs and
-  133,000 LUTs (HLS comparison before the DeltaNet load change, 20 engines, two-phase off). The feature word tells the backend, which then runs K-quant matrices on
-  the CPU. In the Q4_0 files of this document, these are the output head (Q6_K) and `ssm_out` (Q5_K). Use a GGUF file
-  with Q8_0 or Q4_0 for these matrices.
-
-  We tested the combination with two-phase DeltaNet in C simulation, RTL co-simulation and the emulator.
-  We did not build a bitstream with it.
+  only Q4_0 and Q8_0. It does not run Q5_K, Q6_K or the Q8_K activations. The smaller area helps the kernel to meet
+  100 MHz. The feature word tells the backend, which then runs K-quant matrices on the CPU. In the "Q4_0" files from
+  Hugging Face, these are the output head (Q6_K) and `ssm_out` (Q5_K). Use a file
+  [without K-quants](../README.md#files-without-k-quants).
 
 HBM connections (`fpga/connectivity.cfg`):
 
@@ -172,6 +166,7 @@ Operation:
 | `GGML_XRT_DIRECT_START` | not set: register start if `ert_disable` is 1. `1`: register start is necessary. `0`: XRT start. Refer to section 4.3 |
 | `GGML_XRT_GDN` | `0`: the backend does not use the DeltaNet ports (for models without DeltaNet layers) |
 | `GGML_XRT_WAIT_TIMEOUT_MS` | maximum time for one kernel launch (default 180000) |
+| `GGML_XRT_HEAD_RESCORE` | `n` (recommended: `256`): two-stage output head for models with a Q8_0 head. The card uses the head in Q4_0, then the host calculates the `n` largest logits again with the Q8_0 weights. Faster, but an approximation: refer to section 3 of `DESIGN.md`. Default `0`: off |
 | `GGML_XRT_EMULATE` | `1`: the host runs the C++ model of the kernel (emulator build necessary) |
 
 Measurement and diagnosis:
@@ -183,14 +178,15 @@ Measurement and diagnosis:
 | `GGML_XRT_TRACE` | each list starts with a `TRACE` command. Shows the kernel cycles for each command type at exit. The kernel must have feature bit 14. A list then holds one command less |
 | `GGML_XRT_READBACK_ALL` | `1`: copies all results back to the host (default: only the results that a later CPU split reads) |
 | `GGML_XRT_FEATURE_MASK` | bit mask for the fusion bits of the kernel. `0` runs each fusion as its plain command sequence |
+| `GGML_XRT_REPLAY` | `0`: makes the command lists again for each token. Does not use the recorded launches |
 | `GGML_XRT_PLAN_CACHE` | `0`: analyzes each split again. Does not use the cached analysis |
-| `GGML_XRT_PLAN_CHECK` | builds each cached plan again and stops if it is different |
+| `GGML_XRT_PLAN_CHECK` | builds each cached plan and each recorded launch again and stops if it is different |
 | `GGML_XRT_DEBUG` | shows a detailed log |
 | `GGML_XRT_EMULATE_DRY` | the emulator does not run the kernel model. The results are not correct, but the host timing is fast |
 
 ### 4.3 Direct start
 
-The command scheduler of XRT needs 0.2 ms for each kernel launch. With 10–14 launches for each token, this is
+The command scheduler of XRT needs 0.2 ms for each kernel launch. With 9–14 launches for each token, this is
 2–3 ms.
 The direct start writes the control registers of the compute unit (6 µs) and then polls for completion. On the
 test machine, the direct start gives 12–15 % more tokens/s.
@@ -228,7 +224,7 @@ The backend checks these operations: GEMV, RMSNorm, add, SwiGLU, convolution and
 checked operation, it shows `PASS` and the largest absolute difference to the CPU reference. If an operation is
 outside the tolerance, the process stops with `FAIL`. The backend checks a fused command as one unit. With
 `GGML_XRT_VERIFY_CALLS=3000`, 16 generated tokens and the reference bitstream, all 3,208 checks were `PASS` for each
-of the three test models.
+of the three models of the results table.
 
 ### 4.5 Emulator (no card)
 

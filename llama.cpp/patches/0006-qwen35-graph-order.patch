@@ -5,7 +5,19 @@ diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
 index d8ffe43..5c99810 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
-@@ -269,6 +269,17 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
+@@ -152,7 +152,10 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
+     auto * inp = build_inp_mem_hybrid();
+ 
+     ggml_tensor * inp_pos     = build_inp_pos();
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
++    // fpga-llama-gguf: a single token that is an output needs no row selection. The GET_ROWS would run on the CPU
++    // between the last norm and the output head and cost one more offload split.
++    const bool one_output = n_tokens == 1 && n_outputs == 1;
++    ggml_tensor * inp_out_ids = one_output ? nullptr : build_inp_out_ids();
+ 
+     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
+     for (int il = 0; il < n_layer; ++il) {
+@@ -269,6 +272,17 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
      ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s); // [ (n_embd_head * 2) * n_head, n_tokens ]
      cb(Qcur_full, "Qcur_full", il);
  
@@ -23,7 +35,7 @@ index d8ffe43..5c99810 100644
      ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
          ggml_element_size(Qcur_full) * n_embd_head * 2,
          ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head, 0);
-@@ -278,12 +289,6 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
+@@ -278,12 +292,6 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
      Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
      cb(Qcur, "Qcur_normed", il);
  
@@ -36,7 +48,7 @@ index d8ffe43..5c99810 100644
      // Apply K normalization
      Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
      Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
-@@ -359,13 +364,19 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+@@ -359,13 +367,19 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
      ggml_tensor * z         = qkvz.second;
  
      ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);

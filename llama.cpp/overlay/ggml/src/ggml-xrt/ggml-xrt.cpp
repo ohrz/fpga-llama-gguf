@@ -31,6 +31,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -139,6 +140,9 @@ static constexpr int64_t XRT_QC_MAX_ROWS_SMALL = 65536;
 static constexpr int64_t XRT_QC_MAX_ROWS_LARGE = 262144;
 static constexpr unsigned XRT_QC_CMD_WORDS = 8;
 static constexpr size_t XRT_QC_CMD_BYTES = 4096;            // up to 128 commands per launch
+// The command buffer has slots of XRT_QC_CMD_BYTES: slot 0 for lists that are written for every launch, the others
+// keep the lists of recorded splits (xrt_qc_recording).
+static constexpr unsigned XRT_QC_CMD_SLOTS = 128;
 // DeltaNet opcodes: the activation buffer grows by a resident region (F32 weights, conv states) behind the per-list
 // regions, and the recurrent states get four state ports of XRT_QC_STATE_BYTES each.
 static constexpr size_t XRT_QC_ACT_BYTES_GDN = 64ULL << 20;
@@ -230,6 +234,34 @@ struct xrt_qc_plan_entry {
     std::unique_ptr<xrt_qc_plan> plan;
 };
 
+// The launches of one split as its first run made them. ggml_backend_sched gives a split graph a uid that stays the
+// same while llama.cpp reuses the graph. Then all tensors, addresses and command lists are the same too, and
+// xrt_qc_replay repeats the launches without a look at the graph. Only input data, rope positions and the state row
+// ids of GET_ROWS can differ: the first two are read again, other row ids make a new recording.
+struct xrt_qc_recording {
+    struct copy {
+        void * host; size_t bytes; unsigned off;  // off: floats in act
+        bool operator==(const copy & o) const { return host == o.host && bytes == o.bytes && off == o.off; }
+    };
+    struct launch {
+        unsigned slot = 0, n_cmds = 0;
+        size_t in_used = 0, lo = 0, hi = 0;   // act ranges to the card and back, in floats
+        std::vector<copy> inputs, outputs;
+        std::deque<std::vector<float>> owned;                       // host-made inputs
+        std::vector<std::pair<const ggml_tensor *, float *>> ropes;  // ROPE node, its cache in owned
+        ggml_tensor * late = nullptr;  // as qc_late of the context
+        unsigned late_off = 0;
+        const ggml_tensor * head = nullptr;  // weights of a two-stage output head in this launch (xrt_qc_rescore)
+        unsigned head_x = 0, head_y = 0;     // its operand and result in act, in floats
+        bool head_x_sync = false;            // the operand is on the card and outside [lo, hi)
+    };
+    std::deque<launch> launches;
+    std::vector<std::pair<const int32_t *, int32_t>> rows;  // row ids the command lists depend on
+    std::vector<std::pair<const ggml_tensor *, unsigned>> kept_in;   // operands left on the card by the split before
+    std::vector<std::pair<const ggml_tensor *, unsigned>> kept_out;  // results left on the card for the next split
+    uint64_t gemv_count = 0, gemv_bytes = 0;  // for GGML_XRT_TIMING
+};
+
 struct xrt_backend_context {
     xrt::device device;
     std::string kernel_name;
@@ -248,6 +280,8 @@ struct xrt_backend_context {
     bool qc_direct = false;
     xrt::ip qc_ip;
     uint32_t qc_ncmds_reg = 0;  // register offset of n_cmds
+    uint32_t qc_cmds_reg = 0;   // register offset of the command list address
+    unsigned qc_slot = 0;       // command slot in that register
     uint32_t qc_features = 0;   // feature bits of the loaded kernel (0: Q4_0/Q8_0 only)
     bool qc_z_early = false;    // the kernel reads z when a gated GDN step starts (GDN_OUT kernels, even if masked)
     size_t qc_used = 0;         // bytes used in every engine arena; the next tensor starts here in all of them
@@ -265,6 +299,15 @@ struct xrt_backend_context {
     size_t qc_resident_used = 0;                           // floats used in the resident region of act
     std::unordered_map<const void *, unsigned> qc_consts;  // F32 weight data -> resident act offset
     std::vector<xrt_qc_plan_entry> qc_plans;               // split analyses by graph structure
+    std::unordered_map<uint64_t, std::unique_ptr<xrt_qc_recording>> qc_recordings;  // by graph uid
+    unsigned qc_slots_used = 1;
+    xrt_qc_recording * qc_rec = nullptr;                   // the recording of the split that runs now
+    // Results of the last split that only the next split reads (GGML_TENSOR_FLAG_SPLIT_KEPT): data owner -> act offset.
+    std::vector<std::pair<const ggml_tensor *, unsigned>> qc_kept;
+    // Graph output still in act (host copy of the buffer object), not yet in its tensor: see ggml_backend_xrt_get_tensor_async.
+    ggml_tensor * qc_late = nullptr;
+    unsigned qc_late_off = 0;
+    std::vector<unsigned> qc_rescored;  // rows of the last two-stage output head that the host calculated
 };
 
 // ert_disable of the device from sysfs, -1 if it cannot be read. The direct register start needs 1; loading a
@@ -289,16 +332,19 @@ struct xrt_timing_totals {
     std::atomic<uint64_t> gemv_x_ns{0}, gemv_launch_ns{0}, gemv_wait_ns{0}, gemv_y_ns{0};
     std::atomic<uint64_t> plan_ns{0}, flush_ns{0};  // gemvqc16 split analysis; whole flushes (graph - flush = build)
     std::atomic<uint64_t> host_ns{0}, state_ns{0}, operands_ns{0};  // host-only splits, state ops, operand lookup
+    std::atomic<uint64_t> replays{0};  // splits run from their recording
+    std::atomic<uint64_t> rescore_ns{0};  // second stage of the output head (part of y)
     bool enabled = std::getenv("GGML_XRT_TIMING") != nullptr;
     ~xrt_timing_totals() {
         if (!enabled) return;
         fprintf(stderr,
                 "XRT-TIMING: graphs=%llu graph_ms=%.1f gemv=%llu gemv_weight_MB=%.1f x_ms=%.1f launch_ms=%.1f "
-                "wait_ms=%.1f y_ms=%.1f plan_ms=%.1f flush_ms=%.1f host_ms=%.1f state_ms=%.1f operands_ms=%.1f\n",
+                "wait_ms=%.1f y_ms=%.1f plan_ms=%.1f flush_ms=%.1f host_ms=%.1f state_ms=%.1f operands_ms=%.1f replays=%llu rescore_ms=%.1f\n",
                 (unsigned long long) graph_count.load(), graph_ns.load() / 1e6, (unsigned long long) gemv_count.load(),
                 gemv_bytes.load() / 1e6, gemv_x_ns.load() / 1e6, gemv_launch_ns.load() / 1e6,
                 gemv_wait_ns.load() / 1e6, gemv_y_ns.load() / 1e6, plan_ns.load() / 1e6, flush_ns.load() / 1e6,
-                host_ns.load() / 1e6, state_ns.load() / 1e6, operands_ns.load() / 1e6);
+                host_ns.load() / 1e6, state_ns.load() / 1e6, operands_ns.load() / 1e6,
+                (unsigned long long) replays.load(), rescore_ns.load() / 1e6);
     }
 };
 static xrt_timing_totals g_xrt_timing;
@@ -363,6 +409,7 @@ static constexpr uint32_t XRT_QC_FEATURE_GDN_OUT = 32768U;
 static constexpr uint32_t XRT_QC_FEATURE2_MARK = 0x6B520000U;
 static constexpr uint32_t XRT_QC_FEATURE_SIGMOID_MUL = 1U << 16;  // SILU_MUL flag 1: sigmoid(g) * u, strided g
 static constexpr uint32_t XRT_QC_FEATURE_GDN_L2_SUM = 1U << 17;   // GDN with the L2 norm x / sqrt(sum + eps)
+static constexpr uint32_t XRT_QC_FEATURE_SHARED_SCALES = 1U << 19; // column-blocked weights with shared scale words
 
 static uint32_t xrt_active_qc_features() {
     std::lock_guard<std::mutex> lock(xrt_device_context_inst.mutex);
@@ -378,6 +425,27 @@ static unsigned xrt_qc_format(enum ggml_type type, uint32_t features) {
     if (type == GGML_TYPE_Q5_K && (features & XRT_QC_FEATURE_Q5_K)) return 13U;
     if (type == GGML_TYPE_Q6_K && (features & XRT_QC_FEATURE_Q6_K)) return 14U;
     return 0U;
+}
+
+// Two-stage output head (GGML_XRT_HEAD_RESCORE=n, default 0: off): the card runs a Q8_0 head in Q4_0, which halves its
+// weight stream, then the host calculates the n largest logits again with the Q8_0 rows. The other logits stay Q4_0,
+// so this is an approximation: the n candidates and their logits are those of the Q8_0 head only if the Q4_0 head
+// ranks them among its n largest.
+static unsigned xrt_head_rescore() {
+    static const unsigned n = [] {
+        const char * v = std::getenv("GGML_XRT_HEAD_RESCORE");
+        return v == nullptr ? 0U : unsigned(std::max(0, std::atoi(v)));
+    }();
+    return n;
+}
+
+static bool xrt_qc_two_stage(const ggml_tensor * w) {
+    return xrt_head_rescore() > 0 && w->type == GGML_TYPE_Q8_0 && w->ne[1] > XRT_QC_MAX_ROWS_SMALL;
+}
+
+// Format of a weight tensor on the card.
+static unsigned xrt_qc_card_format(const ggml_tensor * w, uint32_t features) {
+    return xrt_qc_two_stage(w) ? 2U : xrt_qc_format(w->type, features);
 }
 
 static void xrt_activate_backend(xrt_backend_context * ctx) {
@@ -684,6 +752,25 @@ struct xrt_gguf_rows {
 
 static xrt_gguf_rows xrt_gguf(const ggml_tensor * w) {
     xrt_gguf_rows r;
+    if (xrt_qc_two_stage(w)) {  // Q8_0 rows converted to Q4_0
+        const int64_t rows = w->ne[1], cols = w->ne[0], threads = 8;
+        r.copy.resize(size_t(rows) * ggml_row_size(GGML_TYPE_Q4_0, cols));
+        const auto to_float = ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float;
+        std::vector<std::thread> pool;
+        for (int64_t t = 0; t < threads; ++t) {
+            pool.emplace_back([&, t] {
+                std::vector<float> row(static_cast<size_t>(cols));
+                for (int64_t i = rows * t / threads; i < rows * (t + 1) / threads; ++i) {
+                    to_float(static_cast<const uint8_t *>(w->data) + size_t(i) * w->nb[1], row.data(), cols);
+                    ggml_quantize_chunk(GGML_TYPE_Q4_0, row.data(), r.copy.data() + size_t(i) * ggml_row_size(GGML_TYPE_Q4_0, cols),
+                                        0, 1, cols, nullptr);
+                }
+            });
+        }
+        for (auto & t : pool) t.join();
+        r.data = r.copy.data();
+        return r;
+    }
     if (!xrt_is_cpu_repack(w)) {
         r.data = static_cast<const uint8_t *>(w->data);
         return r;
@@ -717,7 +804,7 @@ static bool xrt_active_qc_head_fits(const ggml_tensor * w, const ggml_tensor * x
 // feature) with cols a multiple of 128, Q5_K/Q6_K (kernels with those features) with cols a multiple of 256.
 static bool is_single_vector_gemvqc(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     const int64_t max_rows = xrt_active_qc_max_rows();
-    const unsigned format = xrt_qc_format(src0->type, xrt_active_qc_features());
+    const unsigned format = xrt_qc_card_format(src0, xrt_active_qc_features());
     if (format == 0 || (xrt_is_cpu_repack(src0) && !xrt_repack_layout_known(src0))) {
         return false;
     }
@@ -741,10 +828,10 @@ static uint64_t xrt_qc_weight_offset(xrt_backend_context * ctx, const ggml_tenso
         return it->second;
     }
     const unsigned rows = unsigned(weights->ne[1]), cols = unsigned(weights->ne[0]);
-    const unsigned format = xrt_qc_format(weights->type, ctx->qc_features);
+    const unsigned format = xrt_qc_card_format(weights, ctx->qc_features);
     const bool q6k_packed = (ctx->qc_features & XRT_QC_FEATURE_Q6K_PACKED) != 0;
     const auto arenas = gemvqw_layout::repack(xrt_gguf(weights).data, rows, cols, format, ctx->qc_engines, q6k_packed,
-                                              block_cols);
+                                              block_cols, (ctx->qc_features & XRT_QC_FEATURE_SHARED_SCALES) != 0);
     size_t need = 0;
     for (const auto & arena : arenas) need = std::max(need, align_xrt_word(arena.size()));
     if (ctx->qc_used + need > ctx->qc_arena_bytes) {
@@ -771,6 +858,9 @@ static size_t xrt_qc_round16(size_t floats) { return (floats + 15U) / 16U * 16U;
 // Activation buffer split: external inputs (from host memory) live below XRT_QC_OUT_BASE, results above it.
 static constexpr size_t XRT_QC_OUT_BASE = 256U * 1024U;                     // floats (1 MiB of inputs)
 static constexpr size_t XRT_QC_ACT_FLOATS = XRT_QC_ACT_BYTES / sizeof(float);
+// The results of a split go to the other half of the result region while results of the split before stay there.
+static constexpr size_t XRT_QC_OUT_HALF = (XRT_QC_ACT_FLOATS - XRT_QC_OUT_BASE) / 2;
+static constexpr size_t XRT_QC_LATE_FLOATS = 65536;  // graph outputs of this size stay in act: the logits (qc_late)
 static constexpr unsigned XRT_QC_OP_GEMV = 1, XRT_QC_OP_RMSNORM = 2, XRT_QC_OP_ADD = 3, XRT_QC_OP_SILU_MUL = 4;
 
 static bool xrt_qc_is_vector(const ggml_tensor * t, int64_t n) {
@@ -824,15 +914,17 @@ static bool xrt_active_qc_head_fits(const ggml_tensor * w, const ggml_tensor * x
     if (ctx == nullptr || ctx->qc_arena_bytes >= XRT_QC_ARENA_BYTES_PAIR) return true;
     const unsigned rows = unsigned(w->ne[1]), cols = unsigned(w->ne[0]), engines = ctx->qc_engines;
     const bool packed = (ctx->qc_features & XRT_QC_FEATURE_Q6K_PACKED) != 0;
-    unsigned words = gemvqw_layout::words_per_row(cols, format, packed);
+    const unsigned engine_rows = (rows + engines - 1) / engines;
+    size_t words = size_t(engine_rows) * gemvqw_layout::words_per_row(cols, format, packed);
     while (x->op == GGML_OP_RESHAPE || x->op == GGML_OP_VIEW) x = x->src[0];
     const bool gated_norm = x->op == GGML_OP_MUL && x->src[1] != nullptr && x->src[1]->op == GGML_OP_UNARY &&
                             ggml_get_unary_op(x->src[1]) == GGML_UNARY_OP_SILU;
     if ((ctx->qc_features & XRT_QC_FEATURE_GDN_OUT) && gated_norm && cols % XRT_QC_OUT_BLOCK == 0 &&
         rows <= XRT_QC_OUT_MAX_ROWS * engines) {
-        words = std::max(words, gemvqw_layout::words_per_row_blocked(cols, format, XRT_QC_OUT_BLOCK, packed));
+        words = std::max(words, gemvqw_layout::words_blocked(engine_rows, cols, format, XRT_QC_OUT_BLOCK, packed,
+                                                             (ctx->qc_features & XRT_QC_FEATURE_SHARED_SCALES) != 0));
     }
-    const size_t need = align_xrt_word(size_t((rows + engines - 1) / engines) * words * XRT_WORD_BYTES);
+    const size_t need = align_xrt_word(words * XRT_WORD_BYTES);
     if (rows <= XRT_QC_MAX_ROWS_SMALL) {
         if (ctx->qc_planned.emplace(w, need).second) ctx->qc_planned_bytes += need;
         return true;
@@ -1057,11 +1149,16 @@ struct xrt_qc_list {
     struct entry { const uint8_t * data; size_t bytes; unsigned off; };
     std::vector<unsigned> cmds;
     std::vector<entry> entries;  // inputs and outputs in the order they were added
+    std::vector<xrt_qc_recording::copy> inputs;
     std::deque<std::vector<float>> owned;  // host-made inputs (rope caches): their addresses stay unique
+    std::vector<std::pair<const ggml_tensor *, float *>> ropes;  // ROPE node, its cache in owned
     std::vector<output> outputs;
     std::vector<check> checks;
     std::vector<std::function<void(xrt_backend_context *)>> verifies;  // DeltaNet opcodes
-    size_t in_used = 0, out_used = XRT_QC_OUT_BASE;
+    size_t in_used = 0, out_base = XRT_QC_OUT_BASE, out_used = XRT_QC_OUT_BASE;
+    bool keep = false;         // the split's last list: its results may stay on the card (SPLIT_KEPT, late output)
+    const ggml_tensor * head = nullptr;  // two-stage output head: weights, act offsets of x and y
+    unsigned head_x = 0, head_y = 0;
     size_t state_load_at = 0;  // command word where the next STATE_LOAD goes: behind the list's last GDN step
     // The list's last GDN step while nothing follows it yet: its flags word, the end of its slots, its output.
     size_t gdn_flags_at = SIZE_MAX, gdn_end = 0;
@@ -1134,10 +1231,6 @@ static const std::vector<float> & xrt_qc_ones() {
     return ones;
 }
 
-static size_t xrt_qc_act_floats(const xrt_backend_context * ctx) {
-    return ctx->qc_gdn ? XRT_QC_RES_BASE : XRT_QC_ACT_FLOATS;  // per-list regions end where the resident one starts
-}
-
 // Floats a node would add to the input and output regions and whether it fits next to the current list.
 static bool xrt_qc_fits(const xrt_qc_list & list, const std::vector<std::pair<const void *, size_t>> & inputs,
                         size_t out_floats) {
@@ -1153,6 +1246,7 @@ static unsigned xrt_qc_input(xrt_backend_context * ctx, xrt_qc_list & list, cons
     const unsigned off = unsigned(list.in_used);
     ctx->qc_act_bo.write(data, floats * sizeof(float), size_t(off) * sizeof(float));
     list.entries.push_back({static_cast<const uint8_t *>(data), floats * sizeof(float), off});
+    list.inputs.push_back({const_cast<void *>(data), floats * sizeof(float), off});
     list.in_used += xrt_qc_round16(floats);
     return off;
 }
@@ -1178,7 +1272,14 @@ static void xrt_qc_verify(xrt_backend_context * ctx, const xrt_qc_list::check & 
     if (gemv) {
         const ggml_tensor * w = node->src[0];
         ref = gemvq_ref::reference(xrt_gguf(w).data, a, n, c.a_len,
-                                   xrt_qc_format(w->type, ctx->qc_features), magnitude);
+                                   xrt_qc_card_format(w, ctx->qc_features), magnitude);
+        if (xrt_qc_two_stage(w)) {  // the rows of the second stage against the Q8_0 weights
+            for (const unsigned r : ctx->qc_rescored) {
+                std::vector<double> m;
+                ref[r] = gemvq_ref::reference(static_cast<const uint8_t *>(w->data) + size_t(r) * w->nb[1], a, 1, c.a_len, 8U, m)[0];
+                magnitude[r] = m[0];
+            }
+        }
     } else if (c.op == XRT_QC_OP_RMSNORM) {
         ref = gemvq_ref::rmsnorm(a, b, n, c.eps);
     } else if (c.op == XRT_QC_OP_ADD) {
@@ -1230,7 +1331,7 @@ extern "C" int gemvqc16(const void * w0, const void * w1, const void * w2, const
                         const void * st3_rd, void * st3_wr, const void * act_rd);
 #endif
 
-static void xrt_qc_emulate_run(xrt_backend_context * ctx, unsigned n_cmds) {
+static void xrt_qc_emulate_run(xrt_backend_context * ctx, unsigned n_cmds, unsigned slot) {
 #ifdef GGML_XRT_GEMVQ_EMULATE
     std::array<void *, GGML_XRT_EMULATE_ENGINES> w{};
     for (unsigned e = 0; e < w.size(); ++e) w[e] = ctx->qc_weight_bos[e].map<void *>();
@@ -1241,29 +1342,37 @@ static void xrt_qc_emulate_run(xrt_backend_context * ctx, unsigned n_cmds) {
 #if GGML_XRT_EMULATE_ENGINES == 20
                                 w[16], w[17], w[18], w[19],
 #endif
-                                ctx->qc_act_bo.map<void *>(), ctx->qc_cmd_bo.map<const unsigned *>(),
+                                ctx->qc_act_bo.map<void *>(),
+                                ctx->qc_cmd_bo.map<const unsigned *>() + slot * (XRT_QC_CMD_BYTES / sizeof(unsigned)),
                                 n_cmds, st[0], st[0], st[1], st[1], st[2], st[2], st[3], st[3], ctx->qc_act_bo.map<void *>());
     if (status != 0) throw std::runtime_error("gemvqc16 model rejected command " + std::to_string(status));
 #else
     (void) ctx;
     (void) n_cmds;
+    (void) slot;
     throw std::runtime_error("this build has no gemvqc16 model (GGML_XRT_GEMVQ_EMULATE)");
 #endif
 }
 
-// Launches the list, copies every result back to its tensor and runs the optional reference checks.
-// Runs the first n_cmds commands of the command buffer (emulator, direct register start or xrt::run).
-static void xrt_qc_launch(xrt_backend_context * ctx, unsigned n_cmds) {
+// Runs the first n_cmds commands in a slot of the command buffer (emulator, direct register start or xrt::run; the
+// last one with slot 0 only).
+static void xrt_qc_launch(xrt_backend_context * ctx, unsigned n_cmds, unsigned slot = 0) {
     // GGML_XRT_EMULATE_DRY=1 (diagnostic): the emulator skips the kernel model, so host-side timing runs fast;
     // the results are garbage.
     static const bool dry = std::getenv("GGML_XRT_EMULATE_DRY") != nullptr;
     if (ctx->qc_emulate) {
-        if (!dry || n_cmds == 0) xrt_qc_emulate_run(ctx, n_cmds);
+        if (!dry || n_cmds == 0) xrt_qc_emulate_run(ctx, n_cmds, slot);
     } else if (ctx->qc_direct) {
         // ap_ctrl_chain: start, poll until done or idle, read ap_return (0x10, the 1-based index of a rejected
         // command), then ap_continue.
         {
             xrt_scoped_ns launch_timer{g_xrt_timing.gemv_launch_ns};
+            if (slot != ctx->qc_slot) {
+                const uint64_t address = ctx->qc_cmd_bo.bo.address() + uint64_t(slot) * XRT_QC_CMD_BYTES;
+                ctx->qc_ip.write_register(ctx->qc_cmds_reg, uint32_t(address));
+                ctx->qc_ip.write_register(ctx->qc_cmds_reg + 4, uint32_t(address >> 32));
+                ctx->qc_slot = slot;
+            }
             ctx->qc_ip.write_register(ctx->qc_ncmds_reg, n_cmds);
             ctx->qc_ip.write_register(0x00, 0x1);
         }
@@ -1307,10 +1416,11 @@ static uint32_t xrt_qc_probe_features(xrt_backend_context * ctx) {
     const uint32_t features = (word[0] & 0xFFFF0000U) != XRT_QC_FEATURE_MARK ? 0U :
         (word[0] & 0xFFFFU) | ((word[1] & 0xFFFF0000U) == XRT_QC_FEATURE2_MARK ? (word[1] & 0xFFFFU) << 16 : 0U);
     // GGML_XRT_FEATURE_MASK=<bits> (diagnostic): hides fusion bits of the kernel, so their plain command sequences
-    // run instead. The format and layout bits (Q5_K, Q6_K, Q4_1, packed Q6_K) always stay.
+    // run instead. The format and layout bits (Q5_K, Q6_K, Q4_1, packed Q6_K, shared scale words) always stay.
     ctx->qc_z_early = (features & XRT_QC_FEATURE_GDN_OUT) != 0;
     const char * mask = std::getenv("GGML_XRT_FEATURE_MASK");
-    const uint32_t keep = XRT_QC_FEATURE_Q5_K | XRT_QC_FEATURE_Q6_K | XRT_QC_FEATURE_Q4_1 | XRT_QC_FEATURE_Q6K_PACKED;
+    const uint32_t keep = XRT_QC_FEATURE_Q5_K | XRT_QC_FEATURE_Q6_K | XRT_QC_FEATURE_Q4_1 | XRT_QC_FEATURE_Q6K_PACKED |
+                          XRT_QC_FEATURE_SHARED_SCALES;
     return mask != nullptr ? features & (uint32_t(std::strtoul(mask, nullptr, 0)) | keep) : features;
 }
 
@@ -1373,9 +1483,10 @@ static void xrt_qc_trace_collect(xrt_backend_context * ctx, const std::vector<un
             if (cmd[0] == XRT_QC_OP_GDN && k < n) blocked = (cmd[XRT_QC_CMD_WORDS + 3] & XRT_QC_GDN_WITH_OUT) != 0;
             if (cmd[0] != 1U) continue;
             const unsigned format = cmd[1] & 0xffU;
-            words += (cmd[2] + ctx->qc_engines - 1) / ctx->qc_engines *
-                     (blocked ? gemvqw_layout::words_per_row_blocked(cmd[3], format, XRT_QC_OUT_BLOCK, packed)
-                              : gemvqw_layout::words_per_row(cmd[3], format, packed));
+            const unsigned rows = (cmd[2] + ctx->qc_engines - 1) / ctx->qc_engines;
+            words += blocked ? gemvqw_layout::words_blocked(rows, cmd[3], format, XRT_QC_OUT_BLOCK, packed,
+                                                            (ctx->qc_features & XRT_QC_FEATURE_SHARED_SCALES) != 0)
+                             : size_t(rows) * gemvqw_layout::words_per_row(cmd[3], format, packed);
             blocked = false;
         }
         return words;
@@ -1411,6 +1522,140 @@ static void xrt_qc_trace_collect(xrt_backend_context * ctx, const std::vector<un
     }
 }
 
+// Second stage of the output head: the largest logits again with the Q8_0 rows of the model, in place in the host copy
+// of act. Same arithmetic as the CPU reference (gemvq_ref::reference).
+static void xrt_qc_rescore(xrt_backend_context * ctx, const ggml_tensor * w, const float * x, float * y) {
+    xrt_scoped_ns timer{g_xrt_timing.rescore_ns};
+    const unsigned rows = unsigned(w->ne[1]), blocks = unsigned(w->ne[0]) / 32, want = std::min(xrt_head_rescore(), rows);
+    // Candidates: all rows above a threshold from a sample of the logits, or all rows if that gives too few.
+    constexpr unsigned STEP = 61, GROUP = 16;
+    std::vector<float> sample;
+    for (unsigned r = 0; r < rows; r += STEP) sample.push_back(y[r]);
+    const size_t nth = std::min(sample.size() - 1, size_t(3 * want / STEP + 8));
+    std::nth_element(sample.begin(), sample.begin() + std::ptrdiff_t(nth), sample.end(), std::greater<float>());
+    auto & top = ctx->qc_rescored;
+    for (float limit = sample[nth];; limit = -INFINITY) {
+        top.clear();
+        for (unsigned r0 = 0; r0 < rows; r0 += GROUP) {
+            const unsigned r1 = std::min(rows, r0 + GROUP);
+            int any = 0;
+            for (unsigned r = r0; r < r1; ++r) any |= y[r] >= limit;
+            if (any == 0) continue;
+            for (unsigned r = r0; r < r1; ++r) if (y[r] >= limit) top.push_back(r);
+        }
+        if (top.size() >= want || limit == -INFINITY) break;
+    }
+    if (top.size() > want) {
+        std::nth_element(top.begin(), top.begin() + want, top.end(), [y](unsigned a, unsigned b) { return y[a] > y[b]; });
+        top.resize(want);
+    }
+    std::vector<int8_t> q(size_t(blocks) * 32);
+    std::vector<float> d(blocks);
+    for (unsigned b = 0; b < blocks; ++b) {
+        float amax = 0;
+        for (unsigned j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[b * 32 + j]));
+        const float scale = amax / 127.0f, id = scale ? 1.0f / scale : 0.0f;
+        d[b] = gemvq_ref::half_to_float(gemvq_ref::float_to_half(scale));
+        for (unsigned j = 0; j < 32; ++j) q[b * 32 + j] = int8_t(std::roundf(x[b * 32 + j] * id));
+    }
+    for (const unsigned r : top) {
+        const uint8_t * block = static_cast<const uint8_t *>(w->data) + size_t(r) * w->nb[1];
+        float sum = 0;
+        for (unsigned b = 0; b < blocks; ++b, block += 34) {
+            const auto * v = reinterpret_cast<const int8_t *>(block + 2);
+            int dot = 0;
+            for (unsigned j = 0; j < 32; ++j) dot += int(v[j]) * q[b * 32 + j];
+            sum += float(dot) * (gemvq_ref::half_to_float(uint16_t(block[0] | block[1] << 8)) * d[b]);
+        }
+        y[r] = sum;
+    }
+}
+
+// Syncs the inputs (already in the host copy of act), runs the command list in its slot and reads the results back.
+static void xrt_qc_run_launch(xrt_backend_context * ctx, const xrt_qc_recording::launch & l) {
+    {
+        xrt_scoped_ns x_timer{g_xrt_timing.gemv_x_ns};
+        ctx->qc_act_bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, align_xrt_word(l.in_used * sizeof(float)), 0);
+    }
+    xrt_qc_launch(ctx, l.n_cmds, l.slot);
+    xrt_scoped_ns y_timer{g_xrt_timing.gemv_y_ns};
+    if (l.hi > l.lo) {
+        ctx->qc_act_bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE, align_xrt_word((l.hi - l.lo) * sizeof(float)), l.lo * sizeof(float));
+        if (l.head != nullptr) {
+            if (l.head_x_sync) {
+                ctx->qc_act_bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE, align_xrt_word(size_t(l.head->ne[0]) * sizeof(float)), size_t(l.head_x) * sizeof(float));
+            }
+            float * act = ctx->qc_act_bo.map<float *>();
+            xrt_qc_rescore(ctx, l.head, act + l.head_x, act + l.head_y);
+        }
+        for (const auto & o : l.outputs) ctx->qc_act_bo.read(o.host, o.bytes, size_t(o.off) * sizeof(float));
+    }
+    ctx->qc_late = l.late;
+    ctx->qc_late_off = l.late_off;
+}
+
+// Repeats the launches of a recorded split. False (and nothing done) if it needs a new recording.
+static bool xrt_qc_replay(xrt_backend_context * ctx, const xrt_qc_recording & r) {
+    for (const auto & row : r.rows) if (*row.first != row.second) return false;
+    if (r.kept_in != ctx->qc_kept) return false;
+    xrt_scoped_ns flush_timer{g_xrt_timing.flush_ns};
+    for (const auto & l : r.launches) {
+        {
+            xrt_scoped_ns x_timer{g_xrt_timing.gemv_x_ns};
+            for (const auto & rope : l.ropes) {
+                const std::vector<float> cache = xrt_rope_cache(rope.first);
+                std::copy(cache.begin(), cache.end(), rope.second);
+            }
+            for (const auto & in : l.inputs) ctx->qc_act_bo.write(in.host, in.bytes, size_t(in.off) * sizeof(float));
+        }
+        xrt_qc_run_launch(ctx, l);
+    }
+    ctx->qc_kept = r.kept_out;
+    g_xrt_timing.gemv_count += r.gemv_count;
+    g_xrt_timing.gemv_bytes += r.gemv_bytes;
+    ++g_xrt_timing.replays;
+    return true;
+}
+
+// GGML_XRT_PLAN_CHECK=1: a new recording of an unchanged graph must equal the one before.
+static bool xrt_qc_same_recording(xrt_backend_context * ctx, const xrt_qc_recording & a, const xrt_qc_recording & b) {
+    if (a.launches.size() != b.launches.size() || a.kept_in != b.kept_in || a.kept_out != b.kept_out || a.rows != b.rows) return false;
+    const unsigned * cmds = ctx->qc_cmd_bo.map<const unsigned *>();
+    const size_t slot_words = XRT_QC_CMD_BYTES / sizeof(unsigned);
+    for (size_t i = 0; i < a.launches.size(); ++i) {
+        const auto & x = a.launches[i], & y = b.launches[i];
+        if (x.n_cmds != y.n_cmds || x.in_used != y.in_used || x.lo != y.lo || x.hi != y.hi || x.late != y.late ||
+            x.late_off != y.late_off || x.head != y.head || x.head_x != y.head_x || x.head_y != y.head_y ||
+            x.head_x_sync != y.head_x_sync || x.outputs != y.outputs || x.inputs.size() != y.inputs.size() ||
+            x.owned.size() != y.owned.size() || x.ropes.size() != y.ropes.size() ||
+            std::memcmp(cmds + x.slot * slot_words, cmds + y.slot * slot_words, x.n_cmds * XRT_QC_CMD_WORDS * sizeof(unsigned)) != 0) {
+            return false;
+        }
+        const auto owned = [](const xrt_qc_recording::launch & l, const void * p) {
+            for (const auto & v : l.owned) if (v.data() == p) return true;
+            return false;
+        };
+        for (size_t k = 0; k < x.inputs.size(); ++k) {
+            const auto & p = x.inputs[k], & q = y.inputs[k];
+            if (!(p == q) && !(p.bytes == q.bytes && p.off == q.off && owned(x, p.host) && owned(y, q.host))) return false;
+        }
+    }
+    return true;
+}
+
+// Writes the results that stayed on the card to their tensors, for a reader on the host. Legal while they are live: no
+// other tensor uses their memory then. A replay would not repeat it, so the split is not recorded.
+static void xrt_qc_restore_kept(xrt_backend_context * ctx) {
+    for (const auto & k : ctx->qc_kept) {
+        const size_t bytes = ggml_nbytes(k.first), at = size_t(k.second) * sizeof(float);
+        ctx->qc_act_bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE, align_xrt_word(bytes), at);
+        ctx->qc_act_bo.read(k.first->data, bytes, at);
+    }
+    ctx->qc_kept.clear();
+    ctx->qc_rec = nullptr;
+}
+
+// Launches the list, copies every result a later reader needs back to its tensor and runs the optional reference checks.
 static void xrt_qc_flush(xrt_backend_context * ctx, xrt_qc_list & list) {
     if (list.empty()) return;
     xrt_scoped_ns flush_timer{g_xrt_timing.flush_ns};
@@ -1428,52 +1673,71 @@ static void xrt_qc_flush(xrt_backend_context * ctx, xrt_qc_list & list) {
     for (const auto * t : needed) list.undefer(t);
     const bool trace = xrt_trace_requested() && ctx->qc_gdn && (ctx->qc_features & XRT_QC_FEATURE_TRACE) != 0;
     const size_t first = trace ? XRT_QC_CMD_WORDS * sizeof(unsigned) : 0;  // the TRACE command goes in front
+    xrt_qc_recording::launch l;
+    if (ctx->qc_rec != nullptr && ctx->qc_slots_used == XRT_QC_CMD_SLOTS) ctx->qc_rec = nullptr;
+    if (ctx->qc_rec != nullptr) l.slot = ctx->qc_slots_used++;
+    l.n_cmds = unsigned(list.cmds.size() / XRT_QC_CMD_WORDS) + (trace ? 1U : 0U);
+    l.in_used = list.in_used;
+    l.inputs = std::move(list.inputs);
+    l.owned = std::move(list.owned);
+    l.ropes = std::move(list.ropes);
+    l.lo = SIZE_MAX;
+    std::vector<std::pair<const ggml_tensor *, unsigned>> kept;
+    size_t copied = 0;
+    for (const auto & o : list.outputs) {
+        const int flags = o.node->flags;
+        const bool split_output = (flags & GGML_TENSOR_FLAG_SPLIT_OUTPUT) != 0, output = (flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
+        if (list.last_use != nullptr && !split_output && !output) {
+            const auto it = list.last_use->find(o.node);
+            if (it == list.last_use->end() || it->second < list.pos) continue;
+        }
+        if (list.keep && !output && (flags & GGML_TENSOR_FLAG_SPLIT_KEPT)) {
+            kept.push_back({o.node, o.off});
+            continue;
+        }
+        l.lo = std::min(l.lo, size_t(o.off));
+        l.hi = std::max(l.hi, size_t(o.off) + o.floats);
+        copied += o.floats;
+        if (list.keep && output && !split_output && o.floats >= XRT_QC_LATE_FLOATS) {
+            l.late = o.node;
+            l.late_off = o.off;
+        } else {
+            l.outputs.push_back({o.node->data, o.floats * sizeof(float), o.off});
+        }
+    }
+    if (list.head != nullptr) {
+        l.head = list.head;
+        l.head_x = list.head_x;
+        l.head_y = list.head_y;
+        if (l.head_x >= list.out_base && l.head_x < list.out_used) {  // the norm in front of the head: next to the logits
+            l.lo = std::min(l.lo, size_t(l.head_x));
+        } else {
+            l.head_x_sync = l.head_x >= XRT_QC_OUT_BASE;  // kept on the card by the split before; inputs are here already
+        }
+    }
     {
         xrt_scoped_ns x_timer{g_xrt_timing.gemv_x_ns};
-        ctx->qc_act_bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, align_xrt_word(list.in_used * sizeof(float)), 0);
+        const size_t at = l.slot * XRT_QC_CMD_BYTES;
         if (trace) {
             const unsigned trace_cmd[XRT_QC_CMD_WORDS] = {XRT_QC_OP_TRACE, unsigned(XRT_QC_TRACE_OFF)};
-            ctx->qc_cmd_bo.write(trace_cmd, sizeof(trace_cmd), 0);
+            ctx->qc_cmd_bo.write(trace_cmd, sizeof(trace_cmd), at);
         }
-        ctx->qc_cmd_bo.write(list.cmds.data(), list.cmds.size() * sizeof(unsigned), first);
-        ctx->qc_cmd_bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, align_xrt_word(first + list.cmds.size() * sizeof(unsigned)), 0);
+        ctx->qc_cmd_bo.write(list.cmds.data(), list.cmds.size() * sizeof(unsigned), at + first);
+        ctx->qc_cmd_bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, align_xrt_word(first + list.cmds.size() * sizeof(unsigned)), at);
     }
-    xrt_qc_launch(ctx, unsigned(list.cmds.size() / XRT_QC_CMD_WORDS) + (trace ? 1U : 0U));
+    xrt_qc_run_launch(ctx, l);
     if (trace) xrt_qc_trace_collect(ctx, list.cmds);
-    {
-        xrt_scoped_ns y_timer{g_xrt_timing.gemv_y_ns};
-        const auto needed = [&](const ggml_tensor * t) {
-if (list.last_use == nullptr || (t->flags & (GGML_TENSOR_FLAG_SPLIT_OUTPUT | GGML_TENSOR_FLAG_OUTPUT))) {
-                return true;
-            }
-            const auto it = list.last_use->find(t);
-            return it != list.last_use->end() && it->second >= list.pos;
-        };
-        size_t lo = SIZE_MAX, hi = 0, copied = 0;
-        for (const auto & o : list.outputs) {
-            if (!needed(o.node)) continue;
-            lo = std::min(lo, size_t(o.off));
-            hi = std::max(hi, size_t(o.off) + o.floats);
-        }
-        if (hi > lo) {
-            ctx->qc_act_bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE, align_xrt_word((hi - lo) * sizeof(float)), lo * sizeof(float));
-            for (const auto & o : list.outputs) {
-                if (!needed(o.node)) continue;
-                const size_t bytes = o.floats * sizeof(float);
-                ctx->qc_act_bo.read(o.node->data, bytes, size_t(o.off) * sizeof(float));
-                copied += o.floats;
-            }
-        }
-        if (xrt_debug_enabled()) {
-            fprintf(stderr, "XRT-DEBUG: gemvqc16 list commands=%zu inputs=%zu floats outputs=%zu floats, %zu copied back\n",
-                    list.cmds.size() / XRT_QC_CMD_WORDS, list.in_used, list.out_used - XRT_QC_OUT_BASE, copied);
-            // Opcode word of every slot (GDN extension slots count under their first word, which is no opcode).
-            unsigned ops[16] = {};
-            for (size_t i = 0; i < list.cmds.size(); i += XRT_QC_CMD_WORDS) ++ops[std::min(list.cmds[i], 15U)];
-            fprintf(stderr, "XRT-DEBUG: gemvqc16 list opcodes:");
-            for (unsigned o = 1; o < 15; ++o) if (ops[o] != 0) fprintf(stderr, " %u:%u", o, ops[o]);
-            fprintf(stderr, "\n");
-        }
+    if (list.keep) ctx->qc_kept = std::move(kept);
+    if (ctx->qc_rec != nullptr) ctx->qc_rec->launches.push_back(std::move(l));
+    if (xrt_debug_enabled()) {
+        fprintf(stderr, "XRT-DEBUG: gemvqc16 list commands=%zu inputs=%zu floats outputs=%zu floats, %zu copied back\n",
+                list.cmds.size() / XRT_QC_CMD_WORDS, list.in_used, list.out_used - list.out_base, copied);
+        // Opcode word of every slot (GDN extension slots count under their first word, which is no opcode).
+        unsigned ops[16] = {};
+        for (size_t i = 0; i < list.cmds.size(); i += XRT_QC_CMD_WORDS) ++ops[std::min(list.cmds[i], 15U)];
+        fprintf(stderr, "XRT-DEBUG: gemvqc16 list opcodes:");
+        for (unsigned o = 1; o < 15; ++o) if (ops[o] != 0) fprintf(stderr, " %u:%u", o, ops[o]);
+        fprintf(stderr, "\n");
     }
     for (const auto & c : list.checks) {
         if (ctx->verify_calls_remaining <= 0) break;
@@ -1487,14 +1751,16 @@ if (list.last_use == nullptr || (t->flags & (GGML_TENSOR_FLAG_SPLIT_OUTPUT | GGM
     }
     const auto * last_use = list.last_use;
     const int pos = list.pos;
+    const size_t out_base = list.out_base;
     list = xrt_qc_list();
     list.last_use = last_use;
     list.pos = pos;
+    list.out_base = list.out_used = out_base;
 }
 
 // A split without any MUL_MAT is cheaper on the host than one kernel launch (~0.2 ms): RMSNORM, ADD and SwiGLU on
 // single-token vectors take microseconds. Same arithmetic as the CPU reference.
-static bool xrt_qc_run_on_host(struct ggml_cgraph * cgraph) {
+static bool xrt_qc_run_on_host(xrt_backend_context * ctx, struct ggml_cgraph * cgraph) {
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_op op = cgraph->nodes[i]->op;
         if (op == GGML_OP_MUL_MAT) return false;
@@ -1509,6 +1775,7 @@ static bool xrt_qc_run_on_host(struct ggml_cgraph * cgraph) {
             return false;
         }
     }
+    xrt_qc_restore_kept(ctx);
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
         const unsigned n = unsigned(node->ne[0]);
@@ -1551,7 +1818,7 @@ static bool xrt_qc_is_view(const ggml_tensor * node) {
 static void xrt_qc_emit_gemv(xrt_backend_context * ctx, xrt_qc_list & list, ggml_tensor * node, unsigned a_off,
                              unsigned y_off, unsigned flags = 0, unsigned block_cols = 0) {
     const ggml_tensor * w = node->src[0];
-    const unsigned format = xrt_qc_format(w->type, ctx->qc_features);
+    const unsigned format = xrt_qc_card_format(w, ctx->qc_features);
     const unsigned cols = unsigned(w->ne[0]), n = unsigned(node->ne[0]);
     const uint64_t w_off = xrt_qc_weight_offset(ctx, w, block_cols);
     // Row chunks start at multiples of the engine count, so engine e's rows of a chunk follow each other in its
@@ -1565,7 +1832,7 @@ static void xrt_qc_emit_gemv(xrt_backend_context * ctx, xrt_qc_list & list, ggml
         list.cmds.insert(list.cmds.end(), cmd, cmd + XRT_QC_CMD_WORDS);
     }
     ++g_xrt_timing.gemv_count;
-    g_xrt_timing.gemv_bytes += ggml_nbytes(w);
+    g_xrt_timing.gemv_bytes += xrt_qc_two_stage(w) ? n * ggml_row_size(GGML_TYPE_Q4_0, cols) : ggml_nbytes(w);
 }
 
 // Translates a graph split into gemvqc16 command lists. RMS_NORM followed by its weight MUL becomes one
@@ -1578,7 +1845,7 @@ static enum ggml_status xrt_qc_graph_compute(xrt_backend_context * ctx, struct g
             return GGML_STATUS_FAILED;
         }
     }
-    if (xrt_qc_run_on_host(cgraph)) {
+    if (xrt_qc_run_on_host(ctx, cgraph)) {
         return GGML_STATUS_SUCCESS;
     }
     xrt_qc_list list;
@@ -1633,6 +1900,11 @@ static enum ggml_status xrt_qc_graph_compute(xrt_backend_context * ctx, struct g
         const unsigned b_off = b != nullptr ? xrt_qc_input(ctx, list, b, b_len) : 0U;
         const unsigned y_off = xrt_qc_output(list, node, n);
         if (op == XRT_QC_OP_GEMV) {
+            if (xrt_qc_two_stage(node->src[0])) {
+                list.head = node->src[0];
+                list.head_x = a_off;
+                list.head_y = y_off;
+            }
             xrt_qc_emit_gemv(ctx, list, node, a_off, y_off);
         } else {
             unsigned eps_bits = 0;
@@ -1676,6 +1948,22 @@ struct xrt_qc_operand { const ggml_tensor * t; const void * data; size_t floats;
 static std::vector<unsigned> xrt_qc_operands(xrt_backend_context * ctx, xrt_qc_list & list,
                                              const std::vector<xrt_qc_operand> & ops, size_t out_floats,
                                              size_t new_cmds) {
+    // Offset of an operand that the split before left on the card.
+    const auto kept = [&](const xrt_qc_operand & o, unsigned * off) {
+        const ggml_tensor * root = o.t;
+        while (root != nullptr && root->view_src != nullptr) root = root->view_src;
+        for (const auto & k : ctx->qc_kept) {
+            if (k.first != root) continue;
+            const size_t at = size_t(static_cast<const uint8_t *>(o.data) - static_cast<const uint8_t *>(root->data));
+            if (at % XRT_WORD_BYTES != 0) {
+                xrt_qc_restore_kept(ctx);
+                return false;
+            }
+            *off = k.second + unsigned(at / sizeof(float));
+            return true;
+        }
+        return false;
+    };
     bool flush = false;
     size_t in = 0;
     {
@@ -1685,11 +1973,11 @@ static std::vector<unsigned> xrt_qc_operands(xrt_backend_context * ctx, xrt_qc_l
             bool overlap = false;
             if (list.resolve(o.data, o.floats, &off, &overlap)) continue;
             flush = flush || overlap;
-            if (!xrt_qc_is_weight(o.t)) in += xrt_qc_round16(o.floats);
+            if (!xrt_qc_is_weight(o.t) && !kept(o, &off)) in += xrt_qc_round16(o.floats);
         }
     }
     flush = flush || list.in_used + in > XRT_QC_OUT_BASE ||
-            list.out_used + xrt_qc_round16(out_floats) > xrt_qc_act_floats(ctx) ||
+            list.out_used + xrt_qc_round16(out_floats) > list.out_base + XRT_QC_OUT_HALF ||
             (list.cmds.size() / XRT_QC_CMD_WORDS + new_cmds) * XRT_QC_CMD_WORDS * sizeof(unsigned) > xrt_qc_cmd_bytes();
     if (flush) xrt_qc_flush(ctx, list);
     xrt_scoped_ns operands_timer{g_xrt_timing.operands_ns};
@@ -1699,6 +1987,7 @@ static std::vector<unsigned> xrt_qc_operands(xrt_backend_context * ctx, xrt_qc_l
         bool overlap = false;
         if (list.resolve(o.data, o.floats, &off, &overlap)) offs.push_back(off);
         else if (xrt_qc_is_weight(o.t)) offs.push_back(xrt_qc_const(ctx, o.t));
+        else if (kept(o, &off)) offs.push_back(off);
         else offs.push_back(xrt_qc_input(ctx, list, o.data, o.floats));
     }
     return offs;
@@ -1751,9 +2040,11 @@ static const ggml_tensor * xrt_qc_state_src(const ggml_tensor * rd) {
 }
 
 // Pointer to the state row a read rd (from xrt_qc_state_read) takes: row ids[0] of GET_ROWS, or the in-place view.
-static const uint8_t * xrt_qc_state_row(const ggml_tensor * gr) {
+static const uint8_t * xrt_qc_state_row(xrt_backend_context * ctx, const ggml_tensor * gr) {
     if (gr->op != GGML_OP_GET_ROWS) return static_cast<const uint8_t *>(gr->data);
-    const int32_t id = static_cast<const int32_t *>(gr->src[1]->data)[0];
+    const int32_t * ids = static_cast<const int32_t *>(gr->src[1]->data);
+    const int32_t id = ids[0];
+    if (ctx->qc_rec != nullptr) ctx->qc_rec->rows.push_back({ids, id});
     return static_cast<const uint8_t *>(gr->src[0]->data) + size_t(id) * gr->src[0]->nb[1];
 }
 
@@ -2238,6 +2529,21 @@ static const xrt_qc_plan * xrt_qc_get_plan(xrt_backend_context * ctx, struct ggm
 
 static enum ggml_status xrt_qc_graph_compute_gdn(xrt_backend_context * ctx, struct ggml_cgraph * cgraph) {
     const int n_nodes = cgraph->n_nodes;
+    static const bool check = std::getenv("GGML_XRT_PLAN_CHECK") != nullptr;
+    const auto old = ctx->qc_recordings.find(cgraph->uid);
+    if (old != ctx->qc_recordings.end() && !check && xrt_qc_replay(ctx, *old->second)) return GGML_STATUS_SUCCESS;
+    // Only results that this split reads: after an aborted graph the list may hold others, even freed tensors.
+    std::vector<std::pair<const ggml_tensor *, unsigned>> live;
+    for (const auto & k : ctx->qc_kept) {
+        bool read = false;
+        for (int i = 0; i < n_nodes; i++) {
+            for (const ggml_tensor * src : cgraph->nodes[i]->src) {
+                read = read || (src != nullptr && xrt_qc_data_root(src) == k.first && (k.first->flags & GGML_TENSOR_FLAG_SPLIT_KEPT));
+            }
+        }
+        if (read) live.push_back(k);
+    }
+    ctx->qc_kept = std::move(live);
     for (int i = 0; i < n_nodes; i++) {
         const ggml_tensor * node = cgraph->nodes[i];
         if (!xrt_qc_is_view(node) && !xrt_qc_supports_gdn(node)) {
@@ -2247,7 +2553,7 @@ static enum ggml_status xrt_qc_graph_compute_gdn(xrt_backend_context * ctx, stru
     }
     {
         xrt_scoped_ns host_timer{g_xrt_timing.host_ns};
-        if (xrt_qc_run_on_host(cgraph)) return GGML_STATUS_SUCCESS;
+        if (xrt_qc_run_on_host(ctx, cgraph)) return GGML_STATUS_SUCCESS;
     }
     std::optional<xrt_scoped_ns> plan_timer;
     plan_timer.emplace(g_xrt_timing.plan_ns);
@@ -2283,6 +2589,27 @@ static enum ggml_status xrt_qc_graph_compute_gdn(xrt_backend_context * ctx, stru
     std::vector<const ggml_tensor *> fused_sigmoid;  // SIGMOID nodes folded into the next MUL (attention output gate)
     xrt_qc_list list;
     if (with_last_use) list.last_use = &plan->last_use;
+    if (!ctx->qc_kept.empty() && ctx->qc_kept[0].second < XRT_QC_OUT_BASE + XRT_QC_OUT_HALF) {
+        list.out_base = list.out_used = XRT_QC_OUT_BASE + XRT_QC_OUT_HALF;
+    }
+    // Record the split unless its lists differ from the usual ones (reference checks, trace), the start through XRT
+    // takes slot 0 only, or GGML_XRT_REPLAY=0.
+    static const bool replay_off = [] {
+        const char * v = std::getenv("GGML_XRT_REPLAY");
+        return v != nullptr && std::strcmp(v, "0") == 0;
+    }();
+    const bool whole_split = cgraph->uid != 0 && with_last_use;  // not a part of a split for an eval callback
+    auto rec = std::make_unique<xrt_qc_recording>();
+    if (whole_split && !replay_off && !xrt_trace_requested() && (ctx->qc_direct || ctx->qc_emulate)) {
+        if (ctx->qc_slots_used > XRT_QC_CMD_SLOTS / 2 && !check) {  // recordings of old graphs
+            ctx->qc_recordings.clear();
+            ctx->qc_slots_used = 1;
+        }
+        ctx->qc_rec = rec.get();
+        rec->kept_in = ctx->qc_kept;
+        rec->gemv_count = g_xrt_timing.gemv_count;
+        rec->gemv_bytes = g_xrt_timing.gemv_bytes;
+    }
     plan_timer.reset();
     for (int i = 0; i < n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -2298,10 +2625,16 @@ static enum ggml_status xrt_qc_graph_compute_gdn(xrt_backend_context * ctx, stru
             case GGML_OP_MUL_MAT: {
                 const size_t cols = size_t(a->ne[0]);
                 // x from an older deferred norm: the kernel only keeps the newest one on chip.
-                if (root_of(b) != list.last_deferred) list.undefer(root_of(b));
+                // The second stage of the output head reads x on the host.
+                if (root_of(b) != list.last_deferred || xrt_qc_two_stage(a)) list.undefer(root_of(b));
                 const auto offs = xrt_qc_operands(ctx, list, {{b, b->data, cols}}, n,
                                                   (n + XRT_QC_CMD_ROWS - 1) / XRT_QC_CMD_ROWS);
                 const unsigned y_off = xrt_qc_output(list, node, n);
+                if (xrt_qc_two_stage(a)) {
+                    list.head = a;
+                    list.head_x = offs[0];
+                    list.head_y = y_off;
+                }
                 if (late_set.count(node) != 0) list.late_at[node] = list.cmds.size();
                 if (conv_src.count(node) != 0) list.conv_src_at[node] = list.cmds.size();
                 if (add_src.count(node) != 0) list.add_src_at[node] = list.cmds.size();
@@ -2323,6 +2656,7 @@ static enum ggml_status xrt_qc_graph_compute_gdn(xrt_backend_context * ctx, stru
             case GGML_OP_SCALE:
                 if (xrt_rs_buffer_of(a) != nullptr) {  // a state op
                     xrt_qc_flush(ctx, list);
+                    ctx->qc_rec = nullptr;
                     xrt_scoped_ns state_timer{g_xrt_timing.state_ns};
                     xrt_qc_state_op(ctx, node);
                     break;
@@ -2525,7 +2859,7 @@ static enum ggml_status xrt_qc_graph_compute_gdn(xrt_backend_context * ctx, stru
                     const ggml_tensor * w = conv->src[1];
                     const unsigned ch = unsigned(conv->ne[0]);
                     size_t src_within = 0, dst_within = 0;
-                    const auto & src_t = xrt_rs_at(xrt_qc_state_src(p.get_rows), xrt_qc_state_row(p.get_rows), &src_within);
+                    const auto & src_t = xrt_rs_at(xrt_qc_state_src(p.get_rows), xrt_qc_state_row(ctx, p.get_rows), &src_within);
                     const auto & dst_t = xrt_rs_at(p.cpy->src[1], p.cpy->src[1]->data, &dst_within);
                     const unsigned s_src = unsigned(src_t.card + src_within / sizeof(float));
                     const unsigned s_dst = unsigned(dst_t.card + dst_within / sizeof(float));
@@ -2641,6 +2975,7 @@ static enum ggml_status xrt_qc_graph_compute_gdn(xrt_backend_context * ctx, stru
                 const std::vector<float> cache = cs;
                 const auto offs = xrt_qc_operands(ctx, list, {{a, a->data, n}, {nullptr, cs.data(), cs.size()}}, n, 1);
                 list.owned.push_back(std::move(cs));
+                list.ropes.push_back({node, list.owned.back().data()});
                 const unsigned y_off = xrt_qc_output(list, node, n);
                 xrt_qc_push(list, {XRT_QC_OP_ROPE, nd, offs[0], offs[1], y_off, ne0, rows});
                 if (verify) {
@@ -2678,7 +3013,7 @@ static enum ggml_status xrt_qc_graph_compute_gdn(xrt_backend_context * ctx, stru
                 const unsigned hv = unsigned(v->ne[1]), hk = unsigned(q->ne[1]);
                 const size_t S = XRT_QC_GDN_HEAD;
                 size_t src_within = 0, dst_within = 0;
-                const auto & src_t = xrt_rs_at(xrt_qc_state_src(p.get_rows), xrt_qc_state_row(p.get_rows), &src_within);
+                const auto & src_t = xrt_rs_at(xrt_qc_state_src(p.get_rows), xrt_qc_state_row(ctx, p.get_rows), &src_within);
                 const auto & dst_t = xrt_rs_at(p.cpy->src[1], p.cpy->src[1]->data, &dst_within);
                 if (!src_t.striped || !dst_t.striped || src_within % (XRT_QC_STATE_ROW * XRT_QC_STATE_PORTS) != 0 ||
                     dst_within % (XRT_QC_STATE_ROW * XRT_QC_STATE_PORTS) != 0) {
@@ -2806,6 +3141,7 @@ static enum ggml_status xrt_qc_graph_compute_gdn(xrt_backend_context * ctx, stru
             case GGML_OP_CPY:
             case GGML_OP_FILL:
                 xrt_qc_flush(ctx, list);
+                xrt_qc_restore_kept(ctx);  // CPY reads host memory
                 {
                     xrt_scoped_ns state_timer{g_xrt_timing.state_ns};
                     xrt_qc_state_op(ctx, node);
@@ -2817,7 +3153,23 @@ static enum ggml_status xrt_qc_graph_compute_gdn(xrt_backend_context * ctx, stru
         }
     }
     list.pos = n_nodes;
+    list.keep = whole_split;
+    if (list.empty()) ctx->qc_kept.clear();
     xrt_qc_flush(ctx, list);
+    if (!whole_split) ctx->qc_kept.clear();
+    if (ctx->qc_rec != nullptr) {
+        rec->kept_out = ctx->qc_kept;
+        rec->gemv_count = g_xrt_timing.gemv_count - rec->gemv_count;
+        rec->gemv_bytes = g_xrt_timing.gemv_bytes - rec->gemv_bytes;
+        if (check && old != ctx->qc_recordings.end() && old->second->rows == rec->rows) {
+            if (!xrt_qc_same_recording(ctx, *old->second, *rec)) {
+                throw std::runtime_error("recorded gemvqc16 split differs from a fresh one");
+            }
+            ctx->qc_slots_used -= unsigned(rec->launches.size());
+        } else {
+            ctx->qc_recordings[cgraph->uid] = std::move(rec);
+        }
+    }
     return GGML_STATUS_SUCCESS;
 }
 
@@ -2829,6 +3181,8 @@ static enum ggml_status ggml_backend_xrt_graph_compute(ggml_backend_t backend, s
     }
     xrt_scoped_ns graph_timer{g_xrt_timing.graph_ns};
     ++g_xrt_timing.graph_count;
+    ctx->qc_rec = nullptr;
+    ctx->qc_late = nullptr;  // nobody asked for it: a reader calls get_tensor_async or synchronize first
 
     if (xrt_debug_enabled()) {
         fprintf(stderr, "XRT-DEBUG: graph_compute nodes=%d first=%s last=%s\n", cgraph->n_nodes,
@@ -2847,12 +3201,36 @@ static enum ggml_status ggml_backend_xrt_graph_compute(ggml_backend_t backend, s
     return GGML_STATUS_FAILED;
 }
 
+// The logits (a graph output that no split reads) stay in the host copy of act after the last launch: get_tensor_async
+// copies them straight to the reader, which saves one copy of 1 MB for each token. synchronize writes them to their
+// tensor for any other reader.
+static void ggml_backend_xrt_synchronize(ggml_backend_t backend) {
+    auto ctx = (xrt_backend_context *) backend->context;
+    if (ctx->qc_late == nullptr) return;
+    ctx->qc_act_bo.read(ctx->qc_late->data, ggml_nbytes(ctx->qc_late), size_t(ctx->qc_late_off) * sizeof(float));
+    ctx->qc_late = nullptr;
+}
+
+static void ggml_backend_xrt_get_tensor_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data,
+                                              size_t offset, size_t size) {
+    auto ctx = (xrt_backend_context *) backend->context;
+    if (tensor == ctx->qc_late && offset == 0 && size == ggml_nbytes(tensor)) {
+        xrt_scoped_ns y_timer{g_xrt_timing.gemv_y_ns};
+        ctx->qc_act_bo.read(data, size, size_t(ctx->qc_late_off) * sizeof(float));
+        ctx->qc_late = nullptr;
+        return;
+    }
+    ggml_backend_xrt_synchronize(backend);
+    ggml_backend_tensor_get(tensor, data, offset, size);
+}
+
 static const struct ggml_backend_i xrt_backend_iface = {
     .get_name          = ggml_backend_xrt_get_name,
     .free              = ggml_backend_xrt_free,
     .set_tensor_async  = NULL,
-    .get_tensor_async  = NULL,
+    .get_tensor_async  = ggml_backend_xrt_get_tensor_async,
     .cpy_tensor_async  = NULL,
+    .synchronize       = ggml_backend_xrt_synchronize,
     .graph_compute     = ggml_backend_xrt_graph_compute,
     .event_record      = NULL,
     .event_wait        = NULL,
@@ -2914,7 +3292,7 @@ static ggml_backend_t ggml_backend_xrt_dev_init_backend(ggml_backend_dev_t dev, 
             ctx->qc_arena_bytes = ctx->qc_engines > 16 ? XRT_QC_ARENA_BYTES : XRT_QC_ARENA_BYTES_PAIR;
             for (unsigned e = 0; e < ctx->qc_engines; ++e) ctx->qc_weight_bos.emplace_back(ctx->qc_arena_bytes);
             ctx->qc_act_bo = xrt_qc_mem(XRT_QC_ACT_BYTES_GDN);
-            ctx->qc_cmd_bo = xrt_qc_mem(XRT_QC_CMD_BYTES);
+            ctx->qc_cmd_bo = xrt_qc_mem(XRT_QC_CMD_BYTES * XRT_QC_CMD_SLOTS);
             for (unsigned p = 0; p < XRT_QC_STATE_PORTS; ++p) ctx->qc_state_bos.emplace_back(XRT_QC_STATE_BYTES);
             ctx->qc_features = xrt_qc_probe_features(ctx);
             xrt_activate_backend(ctx);
@@ -2996,7 +3374,7 @@ static ggml_backend_t ggml_backend_xrt_dev_init_backend(ggml_backend_dev_t dev, 
         }
         ctx->qc_act_bo = xrt_qc_mem(xrt::bo(ctx->device, ctx->qc_gdn ? XRT_QC_ACT_BYTES_GDN : XRT_QC_ACT_BYTES,
                                             bank(act_arg)));
-        ctx->qc_cmd_bo = xrt_qc_mem(xrt::bo(ctx->device, XRT_QC_CMD_BYTES, bank(act_arg + 1)));
+        ctx->qc_cmd_bo = xrt_qc_mem(xrt::bo(ctx->device, XRT_QC_CMD_BYTES * XRT_QC_CMD_SLOTS, bank(act_arg + 1)));
         // st<p>_rd and st<p>_wr share one AXI port and get the same buffer.
         for (unsigned p = 0; ctx->qc_gdn && p < XRT_QC_STATE_PORTS; ++p) {
             ctx->qc_state_bos.emplace_back(xrt::bo(ctx->device, XRT_QC_STATE_BYTES, bank(act_arg + 3 + int(2 * p))));
@@ -3027,6 +3405,7 @@ static ggml_backend_t ggml_backend_xrt_dev_init_backend(ggml_backend_dev_t dev, 
                 ctx->qc_ip.write_register(reg.at(arg), uint32_t(address));
                 ctx->qc_ip.write_register(reg.at(arg) + 4, uint32_t(address >> 32));
             }
+            ctx->qc_cmds_reg = reg.at(act_arg + 1);
             ctx->qc_ncmds_reg = reg.at(act_arg + 2);
         } else {
             ctx->qc_run = xrt::run(ctx->kernels[0]);

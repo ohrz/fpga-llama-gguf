@@ -25,19 +25,23 @@ static_assert(E == 16 || E == 20, "the activation broadcast chain is written out
 // conv: the rows are channels of a CONV epilog (kernel at c_w, state from c_src to c_dst, SiLU if silu); y_off is
 // then the CONV's y. add: y + r (r at r_off, in rbuf during the pass) goes to y_off, the ADD's y. Engine e streams words + (e < rem ? wpr : 0) words (rows / 16 or one row more), so no engine
 // multiplies. blocks: column blocks of the matrix (1, or cols / 256 for the column-blocked GEMV of a GDN pass, whose
-// wpr then counts the words of all blocks of a row); bwords, bwpr: words and wpr of one column block.
+// wpr then counts the words of all blocks); bwords, bwpr: words and wpr of one column block. wpr and bwpr are what the
+// one row more adds: its quant words, and in a column-blocked GEMV a scale word only if it starts a group of rows.
 struct gemv_member {
     unsigned format, rows;
     uint64_t w_off;
     unsigned y_off;
     bool swiglu, conv, silu, add;
     unsigned c_w, c_src, c_dst, r_off;
-    unsigned words, wpr, rem, blocks, bwords, bwpr;
+    ap_uint<24> words, bwords;
+    ap_uint<11> wpr, bwpr;
+    ap_uint<5> rem;
+    ap_uint<7> blocks;
 };
 
 unsigned engine_words(const gemv_member & m, int engine) {
 #pragma HLS INLINE
-    return m.words + (unsigned(engine) < m.rem ? m.wpr : 0U);
+    return m.words + (unsigned(engine) < m.rem ? unsigned(m.wpr) : 0U);
 }
 
 gemv_member pick(unsigned i, gemv_member m0, gemv_member m1, gemv_member m2, gemv_member m3) {
@@ -62,22 +66,28 @@ void read_group(const ap_uint<512> * w, GEMVQC_MEMBER_PARAMS, unsigned n, int en
 // block is computed; blocks_per_row counts the 32-column blocks of one column block. A column-blocked GEMV is the
 // only member of its pass; its rows sum up in racc from block to block.
 void compute_group(hls::stream<ap_uint<512>> & words, hls::stream<xmsg> & xloc, unsigned per, GEMVQC_MEMBER_PARAMS,
-                   unsigned n, int engine, unsigned blocks_per_row, hls::stream<float> & row_results) {
+                   unsigned n, int engine, unsigned blocks_per_row, bool blocked, hls::stream<float> & row_results) {
     acc_t racc[MAX_BLOCKED_ROWS];
     xq_word local_xq[XWORDS];
     xs_word local_xs[XWORDS];
-    const unsigned blocks = n == 0 ? 0U : m0.blocks;
+    const unsigned blocks = n == 0 ? 0U : unsigned(m0.blocks);
     COMPUTE_BLOCKS: for (unsigned b = 0; b < blocks; ++b) {
-        X_LOCAL: for (unsigned i = 0; i < per; ++i) {
+        xq_word q = 0;
+        xs_word s = 0;
+        X_LOCAL: for (unsigned i = 0; i < per * XBEATS; ++i) {
 #pragma HLS PIPELINE II=1
             const xmsg m = xloc.read();
-            local_xq[i] = m.q;
-            local_xs[i] = m.s;
+            q = (q >> 256) | (xq_word(m.q) << 768);
+            s = (s >> 32) | (xs_word(m.s) << 96);
+            if (i % XBEATS == XBEATS - 1U) {
+                local_xq[i / XBEATS] = q;
+                local_xs[i / XBEATS] = s;
+            }
         }
         COMPUTE_GROUP: for (unsigned i = 0; i < n; ++i) {
             const gemv_member m = pick(i, GEMVQC_MEMBERS);
-            compute_words(words, local_xq, local_xs, m.format, m.bwords + (unsigned(engine) < m.rem ? m.bwpr : 0U),
-                          blocks_per_row, row_results, racc, b == 0, b == blocks - 1U);
+            compute_words(words, local_xq, local_xs, m.format, m.bwords + (unsigned(engine) < m.rem ? unsigned(m.bwpr) : 0U),
+                          blocks_per_row, row_results, blocked, racc, b == 0, b == blocks - 1U);
         }
     }
 }
@@ -94,40 +104,41 @@ constexpr unsigned PAIR_ROWS = 16384;  // rows of a SwiGLU pair (on-chip buffer 
 constexpr unsigned ADD_ROWS = 16384;   // rows of an add member (on-chip buffer of the residual)
 
 #if GEMVQC16_ENGINES == 16
-// Output word w of a member: row r comes from engine r % 16 and lands in lane r % 16; lanes past the last row are 0.
-gemvqc_ops::vword gather(hls::stream<float> (&row_results)[E], unsigned w, unsigned rows) {
+// Output word of a member (words in order): row r comes from engine r % 16 and lands in lane r % 16; lanes past the
+// last row are 0. left: rows from this word on.
+gemvqc_ops::vword gather(hls::stream<float> (&row_results)[E], ap_uint<17> & left, ap_uint<5> &) {
 #pragma HLS INLINE
-    const unsigned left = rows - w * 16U;  // rows from this word on, at least 1
     gemvqc_ops::vword word = 0;
     for (int l = 15; l >= 0; --l) {
 #pragma HLS UNROLL
         const uint32_t bits = unsigned(l) < left ? float_bits(row_results[l].read()) : 0U;
         word = (word << 32) | gemvqc_ops::vword(bits);
     }
+    left = left > 16U ? ap_uint<17>(left - 16U) : ap_uint<17>(0);
     return word;
 }
 #else
-// Output word w of a member: row r = 16 w + l (lane l) comes from engine r % E. Each engine gives at most one row per
-// word, and the words are gathered in order, so every engine's rows leave its stream in row order. Lanes past the
-// last row are 0.
-gemvqc_ops::vword gather(hls::stream<float> (&row_results)[E], unsigned w, unsigned rows) {
+// Output word of a member (words in order): row 16 w + l (lane l) comes from engine (16 w + l) % E. base is the engine
+// of lane 0 (0 for word 0) and moves on by 16 mod E; no divider. left: rows from this word on.
+gemvqc_ops::vword gather(hls::stream<float> (&row_results)[E], ap_uint<17> & left, ap_uint<5> & base) {
 #pragma HLS INLINE
-    const unsigned left = rows - w * 16U;  // rows from this word on, at least 1
-    const unsigned base = (w * 16U) % unsigned(E);  // engine of lane 0
     float v[E];
 #pragma HLS ARRAY_PARTITION variable=v complete
     for (unsigned e = 0; e < unsigned(E); ++e) {
 #pragma HLS UNROLL
-        const unsigned l = e >= base ? e - base : e + unsigned(E) - base;  // lane of engine e in this word
+        const ap_uint<5> l = ap_uint<5>(e) >= base ? ap_uint<5>(e - base) : ap_uint<5>(e + unsigned(E) - base);
         v[e] = l < 16U && l < left ? row_results[e].read() : 0.0f;
     }
     gemvqc_ops::vword word = 0;
     for (int l = 15; l >= 0; --l) {
 #pragma HLS UNROLL
-        const unsigned e = base + unsigned(l) < unsigned(E) ? base + unsigned(l) : base + unsigned(l) - unsigned(E);
+        const ap_uint<6> s = base + unsigned(l);
+        const ap_uint<5> e = s < unsigned(E) ? ap_uint<5>(s) : ap_uint<5>(s - unsigned(E));
         const uint32_t bits = unsigned(l) < left ? float_bits(v[e]) : 0U;
         word = (word << 32) | gemvqc_ops::vword(bits);
     }
+    left = left > 16U ? ap_uint<17>(left - 16U) : ap_uint<17>(0);
+    base = base < unsigned(E) - 16U ? ap_uint<5>(base + 16U) : ap_uint<5>(base + 16U - unsigned(E));
     return word;
 }
 #endif
@@ -189,6 +200,21 @@ void conv_fetch(const gemvqc_ops::vword * act_rd, GEMVQC_MEMBER_PARAMS, unsigned
     }
 }
 
+// Engine streams -> output words, member by member (one gather for all epilogs of store_rows).
+void gather_rows(hls::stream<float> (&row_results)[E], GEMVQC_MEMBER_PARAMS, unsigned n,
+                 hls::stream<gemvqc_ops::vword> & rw) {
+    GATHER_MEMBERS: for (unsigned i = 0; i < n; ++i) {
+        const gemv_member m = pick(i, GEMVQC_MEMBERS);
+        ap_uint<17> left = m.rows;
+        ap_uint<5> base = 0;
+        const ap_uint<13> words = (m.rows + 15U) / 16U;
+        GATHER: for (ap_uint<13> w = 0; w < words; ++w) {
+#pragma HLS PIPELINE II=1
+            rw.write(gather(row_results, left, base));
+        }
+    }
+}
+
 // Engine streams -> act, member by member, 16 rows per 512-bit word. Only this process touches act during the
 // pass (the quantizer reads x from on-chip copies), so results go straight to their place. g of a SwiGLU pair goes to gbuf; for its u
 // the epilog computes silu(g) * u one lane per cycle (silu_mul_f, the arithmetic of the SILU_MUL opcode), which
@@ -200,7 +226,7 @@ void conv_fetch(const gemvqc_ops::vword * act_rd, GEMVQC_MEMBER_PARAMS, unsigned
 // residual comes to rbuf first, while the engines still wait for x and their first weights.
 // The GDN step's output words (gy, gdn_words of them, to gdn_y) are stored before the members if gdn_first (their
 // GEMV needs all of them first), else after them (gy holds a whole step, so the step never waits for the members).
-void store_rows(hls::stream<float> (&row_results)[E], gemvqc_ops::vword * act, gemvqc_ops::vword * gbuf,
+void store_rows(hls::stream<gemvqc_ops::vword> & rw, gemvqc_ops::vword * act, gemvqc_ops::vword * gbuf,
                 gemvqc_ops::vword * rbuf, hls::stream<conv_state> & sst, hls::stream<conv_kernel> & skw,
                 GEMVQC_MEMBER_PARAMS, unsigned n, hls::stream<gemvqc_ops::vword> & gy, unsigned gdn_words,
                 unsigned gdn_y, bool gdn_first) {
@@ -224,7 +250,7 @@ void store_rows(hls::stream<float> (&row_results)[E], gemvqc_ops::vword * act, g
         if (m.swiglu) {
             STORE_G: for (unsigned w = 0; w < words; ++w) {
 #pragma HLS PIPELINE II=1
-                gbuf[w] = gather(row_results, w, m.rows);
+                gbuf[w] = rw.read();
             }
         } else if (pair) {
             gemvqc_ops::vword u = 0, g = 0, out = 0;
@@ -232,7 +258,7 @@ void store_rows(hls::stream<float> (&row_results)[E], gemvqc_ops::vword * act, g
 #pragma HLS PIPELINE II=1
                 const unsigned w = j / 16U, lane = j % 16U;
                 if (lane == 0) {
-                    u = gather(row_results, w, m.rows);
+                    u = rw.read();
                     g = gbuf[w];
                 }
                 const float v = gemvqc_ops::silu_mul_f(word_lane_float(g, 0), word_lane_float(u, 0));
@@ -252,7 +278,7 @@ void store_rows(hls::stream<float> (&row_results)[E], gemvqc_ops::vword * act, g
 #pragma HLS PIPELINE II=1
                 const unsigned w = j / 16U, lane = j % 16U;
                 if (lane == 0) {
-                    u = gather(row_results, w, m.rows);
+                    u = rw.read();
                     s = sst.read();
                     k = skw.read();
                 }
@@ -285,7 +311,7 @@ void store_rows(hls::stream<float> (&row_results)[E], gemvqc_ops::vword * act, g
 #pragma HLS PIPELINE II=1
                 const unsigned w = j / 4U, q = j % 4U;
                 if (q == 0) {
-                    u = gather(row_results, w, m.rows);
+                    u = rw.read();
                     r = rbuf[w];
                 }
                 ap_uint<128> sum = 0;
@@ -302,7 +328,7 @@ void store_rows(hls::stream<float> (&row_results)[E], gemvqc_ops::vword * act, g
         } else {
             STORE_Y: for (unsigned w = 0; w < words; ++w) {
 #pragma HLS PIPELINE II=1
-                y[w] = gather(row_results, w, m.rows);
+                y[w] = rw.read();
             }
         }
         pair = m.swiglu;
@@ -317,7 +343,7 @@ void store_rows(hls::stream<float> (&row_results)[E], gemvqc_ops::vword * act, g
 
 #define GEMVQC16_READ(n) read_group(w##n, GEMVQC_MEMBERS, n_members, n, blocks_per_row, words[n])
 #define GEMVQC16_COMPUTE(n) \
-    compute_group(words[n], xloc[n], xwords, GEMVQC_MEMBERS, n_members, n, blocks_per_row, row_results[n])
+    compute_group(words[n], xloc[n], xwords, GEMVQC_MEMBERS, n_members, n, blocks_per_row, x_from_gdn, row_results[n])
 
 // One pass: a GEMV group (n_members may be 0) and, on the state ports, the state work of `pass` (transfers sized by
 // the command processor so that they finish no later than the engines, and possibly a GDN step).
@@ -354,10 +380,12 @@ void gemv_core(const ap_uint<512> * w0, const ap_uint<512> * w1, const ap_uint<5
     hls::stream<xmsg> link[E], xloc[E];
 #pragma HLS STREAM variable=xin depth=4
 #pragma HLS STREAM variable=link depth=2
-#pragma HLS STREAM variable=xloc depth=2
+#pragma HLS STREAM variable=xloc depth=8
+#pragma HLS BIND_STORAGE variable=xloc type=fifo impl=srl
     // Shallow FIFOs (LUT shift registers): the m_axi adapters buffer the outstanding bursts.
     hls::stream<ap_uint<512>> words[E];
 #pragma HLS STREAM variable=words depth=16
+#pragma HLS BIND_STORAGE variable=words type=fifo impl=srl
     hls::stream<float> row_results[E];
 #pragma HLS STREAM variable=row_results depth=16
     hls::stream<conv_state> sst;
@@ -388,9 +416,9 @@ void gemv_core(const ap_uint<512> * w0, const ap_uint<512> * w1, const ap_uint<5
     x_source_onchip(nx, nw, xbuf, scale, weighted, from_norm, x_from_gdn, x_words, gx, xin);
     quantize_any_stream(xin, k_quant, units, link[0], q8_1);
 #if GEMVQC16_ENGINES == 20
-    XCOPY_CHAIN20(x_blocks * xwords);
+    XCOPY_CHAIN20(x_blocks * xwords * XBEATS);
 #else
-    XCOPY_CHAIN(x_blocks * xwords);
+    XCOPY_CHAIN(x_blocks * xwords * XBEATS);
 #endif
     GEMVQC16_READ(0);
     GEMVQC16_READ(1);
@@ -437,7 +465,10 @@ void gemv_core(const ap_uint<512> * w0, const ap_uint<512> * w1, const ap_uint<5
     GEMVQC16_COMPUTE(19);
 #endif
     conv_fetch(act_rd, GEMVQC_MEMBERS, n_members, sst, skw);
-    store_rows(row_results, act, gbuf, rbuf, sst, skw, GEMVQC_MEMBERS, n_members, gy, pass.hv * gemvqc_gdn::SW, gdn_y,
+    hls::stream<gemvqc_ops::vword> rw;
+#pragma HLS STREAM variable=rw depth=4
+    gather_rows(row_results, GEMVQC_MEMBERS, n_members, rw);
+    store_rows(rw, act, gbuf, rbuf, sst, skw, GEMVQC_MEMBERS, n_members, gy, pass.hv * gemvqc_gdn::SW, gdn_y,
                x_from_gdn);
 }
 
@@ -919,15 +950,20 @@ void run_list(const ap_uint<512> * w0, const ap_uint<512> * w1, const ap_uint<51
                             run = false;
                         } else {
                             // Registers as in member_of; m.rows <= MAX_BLOCKED_ROWS * E and rows <= MAX_HEADS * S here.
+                            // Four rows of a block share their scale words (none with K-quants, whose data words
+                            // include the super-block's header).
                             const ap_uint<10> per_engine = stage_reg(ap_uint<10>(ap_uint<17>(m.rows) / unsigned(E)));
-                            const ap_uint<4> bwpr = words_per_row(8U, m.format);
-                            const ap_uint<7> blocks = rows / 256U;
-                            const ap_uint<11> wpr = stage_reg(ap_uint<11>(bwpr * blocks));
+                            const ap_uint<2> scale_words = act_type(m.format) == 2U ? 0U : header_words(m.format);
+                            const ap_uint<4> data = words_per_row(8U, m.format) - scale_words;
+                            const ap_uint<4> bwpr = data + (per_engine % 4U == 0 ? unsigned(scale_words) : 0U);
+                            const ap_uint<14> bwords =
+                                stage_reg(ap_uint<14>(per_engine * data + ap_uint<8>((per_engine + 3U) / 4U) * scale_words));
+                            const ap_uint<5> blocks = rows / 256U;
                             m.blocks = blocks;
                             m.bwpr = bwpr;
-                            m.bwords = ap_uint<14>(per_engine * bwpr);
-                            m.wpr = wpr;
-                            m.words = ap_uint<21>(per_engine * wpr);
+                            m.bwords = bwords;
+                            m.wpr = ap_uint<11>(bwpr * blocks);
+                            m.words = ap_uint<21>(bwords * blocks);
                             for (unsigned k = 0; k < GEMVQC_GROUP; ++k) mem[k] = m;
                             n = 1;
                             cols = rows;
@@ -965,7 +1001,7 @@ void run_list(const ap_uint<512> * w0, const ap_uint<512> * w1, const ap_uint<51
             gemv_core(w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15 GEMVQC16_EXTRA_W_NAMES, nx,
                       nw, buf_a, nd_scale,
                       nd_weighted, from_nd, k_quant, GEMVQ_HAS_Q4_1 && format == GEMVQ_Q4_1,
-                      n == 0 ? 0U : (k_quant ? cols / 256U : cols / 32U), n == 0 ? 0U : mem[0].blocks,
+                      n == 0 ? 0U : (k_quant ? cols / 256U : cols / 32U), n == 0 ? 0U : unsigned(mem[0].blocks),
                       n == 0 ? 0U : (out_gemv ? 2U : cols / 128U),
                       n == 0 ? 0U : cols / 16U,
                       mem[0], mem[1], mem[2], mem[3], n, out_gemv ? 8U : cols / 32U, act, gbuf, rbuf

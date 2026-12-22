@@ -4,7 +4,8 @@ This project adds an AMD **Alveo U50** backend to [llama.cpp](https://github.com
 moves the token generation (decode) of Qwen3.5 models to the card.
 
 An HLS kernel with 20 engines calculates the matrix-vector products and the related layer operations. The kernel
-reads the weights in their **original GGUF quantization** (Q4_0, Q8_0, Q5_K, Q6_K). There is no requantization.
+reads the weights in their **original GGUF quantization** (Q4_0 and Q8_0, with a build switch also Q5_K and Q6_K).
+There is no requantization, if you do not select the two-stage output head.
 Because of this, the card calculates the same model as the CPU.
 
 > **Pre-release.** We tested the project on one machine with Qwen3.5-4B and Qwen3.5-9B only. Read
@@ -12,7 +13,7 @@ Because of this, the card calculates the same model as the CPU.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmark-dark.png">
-  <img alt="Token generation speed, CPU only versus Alveo U50: 31.1 versus 15.6 tokens/s for Qwen3.5-4B Q4_0, 21.3 versus 10.7 for Q8_0, 19.5 versus 9.9 for Qwen3.5-9B Q4_0" src="docs/images/benchmark-light.png">
+  <img alt="Token generation speed, CPU only versus Alveo U50: 38.0 versus 15.0 tokens/s for Qwen3.5-4B Q4_0 without K-quants, 25.5 versus 10.7 for Qwen3.5-4B Q8_0, 22.3 versus 9.4 for Qwen3.5-9B Q4_0 without K-quants" src="docs/images/benchmark-light.png">
 </picture>
 
 ## Results
@@ -23,21 +24,21 @@ the card: AMD Ryzen Threadripper 1950X, 16 cores, no AVX-512.
 
 | Model (GGUF) | CPU only | Alveo U50 | Speed-up |
 | --- | --- | --- | --- |
-| Qwen3.5-4B Q4_0 | 15.64 | **31.10** | 1.99× |
-| Qwen3.5-4B Q8_0 | 10.72 | **21.26** | 1.98× |
-| Qwen3.5-9B Q4_0 | 9.94 | **19.46** | 1.96× |
-| Qwen3.5-4B Q4_0 without K-quants ¹ | 14.99 | **30.63** | 2.04× |
-| Qwen3.5-9B Q4_0 without K-quants ¹ | 9.35 | **19.16** | 2.05× |
+| Qwen3.5-4B Q4_0 without K-quants ¹ | 14.99 | **37.98** | 2.53× |
+| Qwen3.5-4B Q8_0 | 10.72 | **25.46** | 2.37× |
+| Qwen3.5-9B Q4_0 without K-quants ¹ | 9.35 | **22.30** | 2.38× |
 
-¹ Our own files: Q8_0 for the output head and `ssm_out`, Q4_0 for all `ffn_down` matrices. The next kernel needs such
-files (refer to [docs/ROADMAP.md](docs/ROADMAP.md)).
+With the two-stage output head (`GGML_XRT_HEAD_RESCORE=256`), the card is faster: **41.27**, **26.83** and **24.19**
+tokens/s. This option is an approximation. It is off by default (refer to
+[docs/DESIGN.md](docs/DESIGN.md#3-ggml-backend-llamacppoverlayggmlsrcggml-xrt)).
 
-The bitstream has 20 engines, a kernel clock of 94.8 MHz and an HBM clock of 347.9 MHz. All values use the direct
-register start of the kernel (refer to [docs/BUILD.md](docs/BUILD.md#43-direct-start)). We measured all
-values on 2026-12-20 on the same host with the same build of llama.cpp `b9972`.
+¹ Our own files: Q8_0 for the output head and `ssm_out`, Q4_0 for all `ffn_down` matrices. Refer to
+[Files without K-quants](#files-without-k-quants).
 
-The PCIe link ran at 8 GT/s x8. The kernel source has newer changes that this bitstream does not have (refer to
-[docs/BUILD.md](docs/BUILD.md)).
+The bitstream has 20 engines, a kernel clock of 100 MHz and an HBM clock of 425 MHz. It does not have the K-quant
+path (refer to [docs/BUILD.md](docs/BUILD.md#3-fpga-bitstream)). All values use the direct register start of the kernel
+(refer to [docs/BUILD.md](docs/BUILD.md#43-direct-start)). We measured the U50 values on 2026-12-22 and the CPU
+values on 2026-12-20, on the same host with llama.cpp `b9972`. The PCIe link ran at 8 GT/s x8.
 
 ### Performance history
 
@@ -52,16 +53,21 @@ All values are in tokens/s. We measured them on the same host with the same mode
 | 2026-11-07 | `ssm_out` in the DeltaNet pass, sigmoid gate, cycle trace | 16 | 98.8 MHz / 395.1 MHz | 27.88 | 18.61 | 17.13 |
 | 2026-11-07 | 20 engines, output head on the card | 20 | 94.8 MHz / 347.9 MHz | 30.66 | 21.13 | 19.26 |
 | 2026-12-09 | same bitstream, PCIe link at 8 GT/s instead of 5 GT/s | 20 | 94.8 MHz / 347.9 MHz | 31.11 | 21.23 | 19.40 |
-| 2026-12-20 | same bitstream, weight arenas of 252 MiB instead of 250 MiB | 20 | 94.8 MHz / 347.9 MHz | **31.10** | **21.26** | **19.46** |
+| 2026-12-20 | same bitstream, weight arenas of 252 MiB instead of 250 MiB | 20 | 94.8 MHz / 347.9 MHz | 31.10 | 21.26 | 19.46 |
+| 2026-12-22 | kernel without K-quants, two-phase DeltaNet step, less area | 20 | 100 MHz / 409.6 MHz | 35.83 ³ | 24.52 | 21.44 ³ |
+| 2026-12-22 | same bitstream, recorded launches in the backend | 20 | 100 MHz / 409.6 MHz | 37.54 ³ | 25.25 | 22.05 ³ |
+| 2026-12-22 | packed `ssm_out` weights | 20 | 100 MHz / 425 MHz | **37.98** ³ | **25.46** | **22.30** ³ |
+| 2026-12-22 | same bitstream, two-stage output head (approximation, option) | 20 | 100 MHz / 425 MHz | 41.27 ³ | 26.83 | 24.19 ³ |
 
 ¹ 64 generated tokens.
 ² We did not isolate the cause of the difference to the row above.
+³ Files without K-quants. With the bitstream of the row 2026-12-20, these files gave 30.63 (4B) and 19.16 (9B) tokens/s.
 
 Notes:
 
-- The memory bandwidth limits the decode speed. The 20 engines read the weights from HBM at a maximum of 121 GB/s
-  (20 × 64 bytes × 94.8 MHz). For a full token, the card gets 90–101 GB/s.
-- Without the direct register start, each of the 10–14 kernel launches for a token takes 0.2 ms more. The speed
+- The memory bandwidth limits the decode speed. The 20 engines read the weights from HBM at a maximum of 128 GB/s
+  (20 × 64 bytes × 100 MHz). For a full token, the card gets 111–118 GB/s (with the two-stage output head).
+- Without the direct register start, each of the 9–14 kernel launches for a token takes 0.2 ms more. The speed
   then decreases by 12–15 %.
 - The prompt (prefill) runs on the CPU at CPU speed. The card does not make it faster. Refer to
   [Limitations](#limitations).
@@ -83,7 +89,7 @@ Notes:
 ```
 
 - **Command lists.** The backend puts a sequence of supported ggml nodes into one command list. It starts the
-  kernel one time for each list. A token needs 14 launches (Q4_0 models) or 10 launches (Q8_0). The activations stay
+  kernel one time for each list. A token needs 9 launches. Files with Q4_1 matrices need more. The activations stay
   on the card between the commands.
 - **Fused commands.** One pass does a maximum of four GEMVs on the same input and quantizes the input one time. The
   result writer applies SwiGLU, the residual add and the convolution. The kernel applies the norm of the next layer
@@ -127,10 +133,11 @@ refer to [docs/ROADMAP.md](docs/ROADMAP.md#35-newer-llamacpp).
    scripts/build_llama.sh                      # result: build/llama.cpp/build/bin
    ```
 
-2. Build the bitstream (3–4 hours, Vitis/Vivado 2025.2).
+2. Build the bitstream (3–4 hours, Vitis/Vivado 2025.2). The build switches are those of the results table.
 
    ```bash
-   scripts/build_xclbin.sh                     # result: build/xclbin/gemvqc16.xclbin
+   DEFINES="-DGEMVQ_HAS_K=0 -DGEMVQC_GDN_TWO_PHASE=1" scripts/build_xclbin.sh
+                      # result: build/xclbin/gemvqc16.xclbin
    ```
 
 3. Download the model files (refer to [Test data](#test-data)).
@@ -140,11 +147,11 @@ refer to [docs/ROADMAP.md](docs/ROADMAP.md#35-newer-llamacpp).
    export GGML_XRT_KERNEL=gemvqc16
    export GGML_XRT_XCLBIN=$PWD/build/xclbin/gemvqc16.xclbin
    export OMP_WAIT_POLICY=ACTIVE
-   build/llama.cpp/build/bin/llama-cli -m models/Qwen3.5-4B-Q4_0.gguf -ngl 99 -no-cnv -n 64 -p "The capital of France is"
-   build/llama.cpp/build/bin/llama-bench -m models/Qwen3.5-4B-Q4_0.gguf -ngl 99 -p 512 -n 128 -r 3 -t 16
+   build/llama.cpp/build/bin/llama-cli -m models/Qwen3.5-4B-Q8_0.gguf -ngl 99 -no-cnv -n 64 -p "The capital of France is"
+   build/llama.cpp/build/bin/llama-bench -m models/Qwen3.5-4B-Q8_0.gguf -ngl 99 -p 512 -n 128 -r 3 -t 16
    ```
 
-5. To get the results table (CPU only and U50 for the three test models), run `scripts/benchmark.sh`.
+5. To compare CPU only and U50 for the three downloaded models, run `scripts/benchmark.sh`.
 
 The first run uploads the repacked weights to the card. Because of this, the first run is slower than the next
 runs.
@@ -163,8 +170,8 @@ model.
 
 ## Test data
 
-We measured all values with these files. The files are not in this repository. Download them from Hugging Face.
-Then compare the SHA-256 values with the table.
+We used these files and the [files without K-quants](#files-without-k-quants). They are not in this repository. Download
+the files of the table from Hugging Face. Then compare the SHA-256 values with the table.
 
 | File | Size (bytes) | SHA-256 |
 | --- | --- | --- |
@@ -179,13 +186,32 @@ Sources: [unsloth/Qwen3.5-4B-GGUF](https://huggingface.co/unsloth/Qwen3.5-4B-GGU
 
 ```bash
 mkdir -p models
-curl -L -o models/Qwen3.5-4B-Q4_0.gguf \
-  https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_0.gguf
-sha256sum models/Qwen3.5-4B-Q4_0.gguf
+curl -L -o models/Qwen3.5-4B-Q8_0.gguf \
+  https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q8_0.gguf
+sha256sum models/Qwen3.5-4B-Q8_0.gguf
 ```
 
-The "Q4_0" files contain more than one format. The card calculates the Q4_0, Q8_0, Q5_K (`ssm_out`) and Q6_K
-(output head) matrices. The four Q4_1 `ffn_down` tensors stay on the CPU.
+The "Q4_0" files contain more than one format: Q5_K for `ssm_out`, Q6_K for the output head and Q4_1 for four
+`ffn_down` matrices. The bitstream of the results table does not calculate these formats. The CPU then calculates
+these matrices. The 4B Q4_0 file gave only 24.5 tokens/s with the first bitstream of 2026-12-22. Use a Q8_0 file or a
+file without K-quants.
+
+### Files without K-quants
+
+We made these files from the BF16 GGUF of the original model with an importance matrix. The tools `llama-imatrix` and
+`llama-quantize` are part of llama.cpp. `scripts/build_llama.sh` does not build them.
+
+```bash
+llama-imatrix -m Qwen3.5-4B-BF16.gguf -f calibration.txt -c 512 -b 512 --process-output --no-ppl -o 4B.imatrix.gguf
+llama-quantize --imatrix 4B.imatrix.gguf --token-embedding-type q8_0 --output-tensor-type q8_0 \
+    --tensor-type "ssm_out=q8_0" --tensor-type "ssm_alpha=q8_0" --tensor-type "ssm_beta=q8_0" \
+    --tensor-type "ffn_down=q4_0" Qwen3.5-4B-BF16.gguf Qwen3.5-4B-Q4_0-nok.gguf q4_0
+```
+
+- For the 9B model, use `--token-embedding-type q4_0`. The 4B model uses the token embedding as its output head.
+- `calibration.txt` is a general text. We used `calibration_datav3.txt`.
+- On wikitext-2 (200 × 512 tokens), the perplexity was almost the same as for the "Q4_0" files of the table: 0.3 % lower
+  for 4B, 0.2 % higher for 9B. Without the importance matrix, the files are worse.
 
 ## Limitations
 
@@ -193,25 +219,26 @@ The "Q4_0" files contain more than one format. The card calculates the Q4_0, Q8_
   weights stay in the repack format of the CPU. The backend restores the GGUF layout for its upload.
 - **No speed-up for small models.** For each layer, the attention goes back to the CPU. The launch time and the copy
   time are then larger than the gain. Qwen2.5-0.5B ran at 0.3–0.5× of the CPU speed.
-- **Model size.** The repacked weights must fit into the HBM arenas (20 × 252 MiB, tested on the card). The 9B Q4_0
-  model needs 225 MiB for each engine with its output head. The 9B file without K-quants needs 251 MiB. A 9B Q8_0
-  model does not fit. If only the output head does not fit, it stays on the CPU. The backend then shows `XRT Backend: output head on the CPU`.
-- **Formats.** The card supports Q4_0, Q8_0, Q5_K and Q6_K. Q4_1 and all other quantizations stay on the CPU. The
-  matrix width must be a multiple of 128 (256 for K-quants) and a maximum of 16384.
+- **Model size.** The repacked weights must fit into the HBM arenas (20 × 252 MiB, tested on the card). The 9B file
+  without K-quants needs less than 251 MiB for each engine with its output head. A 9B Q8_0 model does not fit. If only the output head does not fit, it stays on the CPU. The backend then shows `XRT Backend: output head on the CPU`.
+- **Formats.** The bitstream of the results table supports Q4_0 and Q8_0. A kernel with the K-quant path also supports
+  Q5_K and Q6_K. Q4_1 and all other quantizations stay on the CPU. The matrix width must be a multiple of 128 (256 for
+  K-quants) and a maximum of 16384.
 - **Numerics.** The results agree with the CPU in the tolerance, but they are not bit-identical. The card
   calculates each row exactly: integer products for each block, exact scale products, a fixed-point sum for each
   row and one rounding to FP32. The CPU kernels of ggml round in FP32 at each step.
 - **Text.** In a greedy test with 16 tokens, the text was the same as on the CPU for the two Q4_0 models.
   Qwen3.5-4B Q8_0 had a different text from the third token. The 4B file without K-quants had a different text in the
-  second half. All checked operations were in the tolerance.
+  second half. All checked operations were in the tolerance. We did this test with the bitstream of 2026-11-07. The
+  bitstreams of 2026-12-22 round the DeltaNet step differently in the last bits. We did not compare their text with the CPU.
 - **Hardware.** We tested one U50 in one host. The PCIe link of this host runs at 8 GT/s x8. We tested two XRT
   versions (refer to [docs/BUILD.md](docs/BUILD.md#1-prerequisites)). We did not test other platform versions or
   other cards.
-- **Timing.** The reference build did not meet the requested clocks. `v++` decreased the kernel clock to 94.8 MHz.
-  The worst paths are in the DeltaNet stages and in the command loop. `v++` decreased the HBM clock to 347.9 MHz,
-  because of paths in the HBM interconnect of the platform. A different run of `v++` can give different clocks.
-- **Port bandwidth.** The lower HBM clock is not a limit for the engines. An HBM port at 347.9 MHz moves 11 GB/s.
-  An engine needs 6.1 GB/s.
+- **Timing.** The kernel clock meets 100 MHz. The HBM clock does not meet the platform value of 450 MHz. `v++` decreased
+  it to 425 MHz. A different run of `v++` can give different clocks.
+- **HBM power.** The card has a limit of 10 W for the HBM. The token generation uses up to 8.8 W. Because of this,
+  a kernel that reads much more data for each second is not possible on this card (refer to
+  [docs/ROADMAP.md](docs/ROADMAP.md#33-higher-bandwidth-limit)).
 
 ## Repository layout
 
