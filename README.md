@@ -196,18 +196,34 @@ file without K-quants.
 
 ### Files without K-quants
 
-We made these files from the BF16 GGUF of the original model with an importance matrix. The tools `llama-imatrix` and
-`llama-quantize` are part of llama.cpp. `scripts/build_llama.sh` does not build them.
+We made these files from the original model with an importance matrix. The commands below make the 4B file. They need
+22 GB of disk space.
 
-```bash
-llama-imatrix -m Qwen3.5-4B-BF16.gguf -f calibration.txt -c 512 -b 512 --process-output --no-ppl -o 4B.imatrix.gguf
-llama-quantize --imatrix 4B.imatrix.gguf --token-embedding-type q8_0 --output-tensor-type q8_0 \
-    --tensor-type "ssm_out=q8_0" --tensor-type "ssm_alpha=q8_0" --tensor-type "ssm_beta=q8_0" \
-    --tensor-type "ffn_down=q4_0" Qwen3.5-4B-BF16.gguf Qwen3.5-4B-Q4_0-nok.gguf q4_0
-```
+1. Build llama.cpp with `scripts/build_llama.sh`.
+2. Download [Qwen/Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) to the directory `models/Qwen3.5-4B`.
+3. Put a general text into the file `models/calibration.txt`. We used `calibration_datav3.txt` (280 KB).
+4. Run these commands in the root directory of the repository:
 
+   ```bash
+   L=build/llama.cpp
+   cmake --build $L/build --target llama-imatrix llama-quantize
+   python3 -m venv build/venv
+   build/venv/bin/pip install -r $L/src/requirements/requirements-convert_hf_to_gguf.txt
+   build/venv/bin/python $L/src/convert_hf_to_gguf.py models/Qwen3.5-4B --outtype bf16 \
+       --outfile models/Qwen3.5-4B-BF16.gguf
+   $L/build/bin/llama-imatrix -m models/Qwen3.5-4B-BF16.gguf -f models/calibration.txt -dev none \
+       -c 512 -b 512 --process-output --no-ppl -o models/4B.imatrix.gguf
+   $L/build/bin/llama-quantize --imatrix models/4B.imatrix.gguf \
+       --token-embedding-type q8_0 --output-tensor-type q8_0 --tensor-type "ssm_out=q8_0" \
+       --tensor-type "ssm_alpha=q8_0" --tensor-type "ssm_beta=q8_0" --tensor-type "ffn_down=q4_0" \
+       models/Qwen3.5-4B-BF16.gguf models/Qwen3.5-4B-Q4_0-nok.gguf q4_0
+   ```
+
+- `llama-imatrix` runs on the CPU with `-dev none`. Without this option, it tries to use the card and stops. On a CPU with
+  16 cores, this step takes about 11 minutes.
 - For the 9B model, use `--token-embedding-type q4_0`. The 4B model uses the token embedding as its output head.
-- `calibration.txt` is a general text. We used `calibration_datav3.txt`.
+- The result is not bit-identical to our file, because the importance matrix is different in the last digits. In a test,
+  0.04 % of the bytes of the Q4_0 matrices were different. The perplexity was the same (9.81).
 - On wikitext-2 (200 × 512 tokens), the perplexity was almost the same as for the "Q4_0" files of the table: 0.3 % lower
   for 4B, 0.2 % higher for 9B. Without the importance matrix, the files are worse.
 
