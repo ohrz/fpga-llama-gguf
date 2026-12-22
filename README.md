@@ -13,7 +13,7 @@ Because of this, the card calculates the same model as the CPU.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmark-dark.png">
-  <img alt="Token generation speed, CPU only versus Alveo U50: 38.0 versus 15.0 tokens/s for Qwen3.5-4B Q4_0 without K-quants, 25.5 versus 10.7 for Qwen3.5-4B Q8_0, 22.3 versus 9.3 for Qwen3.5-9B Q4_0 without K-quants" src="docs/images/benchmark-light.png">
+  <img alt="Token generation speed in tokens/s, CPU only, Alveo U50, Alveo U50 with the two-stage output head: 15.0, 38.0 and 41.3 for Qwen3.5-4B Q4_0 without K-quants; 10.7, 25.5 and 26.8 for Qwen3.5-4B Q8_0; 9.3, 22.3 and 24.2 for Qwen3.5-9B Q4_0 without K-quants" src="docs/images/benchmark-light.png">
 </picture>
 
 ## Results
@@ -22,18 +22,16 @@ The table gives the token generation speed in tokens/s. We used `llama-bench` wi
 threads. The U50 values are the mean of 5 runs. The CPU values are the mean of 3 runs. The CPU is the host CPU of
 the card: AMD Ryzen Threadripper 1950X, 16 cores, no AVX-512.
 
-| Model (GGUF) | CPU only | Alveo U50 | Speed-up |
-| --- | --- | --- | --- |
-| Qwen3.5-4B Q4_0 without K-quants ¹ | 14.99 | **37.98** | 2.53× |
-| Qwen3.5-4B Q8_0 | 10.72 | **25.46** | 2.37× |
-| Qwen3.5-9B Q4_0 without K-quants ¹ | 9.35 | **22.30** | 2.39× |
-
-With the two-stage output head (`GGML_XRT_HEAD_RESCORE=256`), the card is faster: **41.27**, **26.83** and **24.19**
-tokens/s. This option is an approximation. It is off by default (refer to
-[docs/DESIGN.md](docs/DESIGN.md#3-ggml-backend-llamacppoverlayggmlsrcggml-xrt)).
+| Model (GGUF) | CPU only | Alveo U50 | Speed-up | U50, two-stage output head ² | Speed-up |
+| --- | --- | --- | --- | --- | --- |
+| Qwen3.5-4B Q4_0 without K-quants ¹ | 14.99 | 37.98 | 2.53× | **41.27** | 2.75× |
+| Qwen3.5-4B Q8_0 | 10.72 | 25.46 | 2.37× | **26.83** | 2.50× |
+| Qwen3.5-9B Q4_0 without K-quants ¹ | 9.35 | 22.30 | 2.39× | **24.19** | 2.59× |
 
 ¹ Our own files: Q8_0 for the output head and `ssm_out`, Q4_0 for all `ffn_down` matrices. Refer to
 [Files without K-quants](#files-without-k-quants).
+² Set `GGML_XRT_HEAD_RESCORE=256`. This option is an approximation. It is off by default (refer to
+[docs/DESIGN.md](docs/DESIGN.md#3-ggml-backend-llamacppoverlayggmlsrcggml-xrt)).
 
 The bitstream has 20 engines, a kernel clock of 100 MHz and an HBM clock of 425 MHz. It does not have the K-quant
 path (refer to [docs/BUILD.md](docs/BUILD.md#3-fpga-bitstream)). All values use the direct register start of the kernel
@@ -56,8 +54,8 @@ All values are in tokens/s. We measured them on the same host with the same mode
 | 2026-12-20 | same bitstream, weight arenas of 252 MiB instead of 250 MiB | 20 | 94.8 MHz / 347.9 MHz | 31.10 | 21.26 | 19.46 |
 | 2026-12-22 | kernel without K-quants, two-phase DeltaNet step, less area | 20 | 100 MHz / 409.6 MHz | 35.83 ³ | 24.52 | 21.44 ³ |
 | 2026-12-22 | same bitstream, recorded launches in the backend | 20 | 100 MHz / 409.6 MHz | 37.54 ³ | 25.25 | 22.05 ³ |
-| 2026-12-22 | packed `ssm_out` weights | 20 | 100 MHz / 425 MHz | **37.98** ³ | **25.46** | **22.30** ³ |
-| 2026-12-22 | same bitstream, two-stage output head (approximation, option) | 20 | 100 MHz / 425 MHz | 41.27 ³ | 26.83 | 24.19 ³ |
+| 2026-12-22 | packed `ssm_out` weights | 20 | 100 MHz / 425 MHz | 37.98 ³ | 25.46 | 22.30 ³ |
+| 2026-12-22 | same bitstream, two-stage output head (approximation, option) | 20 | 100 MHz / 425 MHz | **41.27** ³ | **26.83** | **24.19** ³ |
 
 ¹ 64 generated tokens.
 ² We did not isolate the cause of the difference to the row above.
