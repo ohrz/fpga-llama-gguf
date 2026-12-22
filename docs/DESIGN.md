@@ -53,7 +53,7 @@ The sequence for one token:
 5. The backend reads back only the results that the CPU reads.
 6. The CPU calculates the attention core, the Q4_1 matrices and the sampler.
 
-A token of a Q4_0 model needs 14 of these cycles. A token of the Q8_0 model needs 10.
+A token needs 9 of these cycles with the models of section 4. Files with Q4_1 matrices need more.
 
 ## 2. Kernel (`fpga/src`)
 
